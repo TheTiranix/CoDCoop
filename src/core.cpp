@@ -1775,6 +1775,9 @@ void HostVehicles()
     if (!game || !CoopActive()) return;
     uint8_t* hostLink = *(uint8_t**)(g::Entity(0) + g::GE_LINK);
     uint8_t* parent = hostLink ? *(uint8_t**)hostLink : nullptr;
+    static uint8_t* lastParent;
+    static DWORD parentSince;  // desde cuando el host va en este vehiculo
+    if (parent != lastParent) lastParent = parent, parentSince = GetTickCount();
     uint8_t** currentVM = &g::currentVM;  // como un frame del juego (los traps usan la VM actual)
     uint8_t* prevVM = *currentVM;
     int prevIn = g::inGameCall;
@@ -1786,8 +1789,10 @@ void HostVehicles()
         uint8_t* link = *(uint8_t**)(ent + g::GE_LINK);
         // pasajero con las manos vacias (tanques: el host no tiene arma de infanteria): un arma del nivel
         int& held = *(int*)(PlayerState(n) + g::PS_WEAPON);
-        bool hostArmed = *(int*)(PlayerState(0) + g::PS_WEAPON) != 0;  // al empezar el nivel el script todavia no le dio
-        if (parent && hostArmed && (!held || VehicleWeapon(held)) && g_weaponTried[n] != parent) {
+        // al empezar el nivel el script todavia no le dio armas al host: se espera a que tenga una, o 3 s en el
+        // vehiculo (en los tanques el host va sin arma en la mano y el remoto quedaba sin nada, issue #14)
+        bool ready = *(int*)(PlayerState(0) + g::PS_WEAPON) != 0 || (parent && GetTickCount() - parentSince > 3000);
+        if (parent && ready && (!held || VehicleWeapon(held)) && g_weaponTried[n] != parent) {
             if (held) {  // el cañón copiado del host antes de este arreglo: fuera de la mano y de la lista
                 *(uint32_t*)(PlayerState(n) + g::PS_WEAPONS + held / 32 * 4) &= ~(1u << (held % 32));
                 held = 0;
