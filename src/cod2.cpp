@@ -1152,6 +1152,68 @@ void HostDowned(float dt)
     }
 }
 
+// ---------- vida de los remotos ----------
+// La vida en el SP la maneja maps\_gameskill.gsc solo para level.player (el host): playerHealthRegen la recupera y
+// healthOverlay pone la sangre en pantalla, un elemento de HUD con el material overlay_low_health. Los elementos de HUD
+// del SP son de todos (cada playerState lleva una copia: gclient +0x5c0, 256 de 0x80 bytes), asi que el remoto veia la
+// sangre del host y su propia vida no volvia nunca. Como hace el script en dificultad normal: sin dano por 2 s vuelve a
+// la maxima; por debajo del 35% espera 3 s y sube un 10% cada 50 ms. En su copia del HUD la sangre sigue su vida.
+constexpr int PS_HUD = 0x5c0, HUD_ELEMS = 256, HUD_SIZE = 0x80, HE_ALPHA = 0x23, HE_FADE_TIME = 0x2c, HE_MATERIAL = 0x3c;
+constexpr float LOW_HEALTH = 0.35f;
+int g_lastHealth[MAX_CLIENTS];
+DWORD g_hurtAt[MAX_CLIENTS], g_regenAt[MAX_CLIENTS];
+
+void HostRemoteHealth()
+{
+    DWORD now = GetTickCount();
+    for (int n = 1; n < MAX_CLIENTS; ++n) {
+        if (!PlayerIn(n) || g_downed[n]) {
+            g_lastHealth[n] = 0;
+            continue;
+        }
+        int h = *(int*)(Entity(n) + GE_HEALTH), max = *(int*)(Entity(n) + GE_MAXHEALTH);
+        if (h < g_lastHealth[n]) g_hurtAt[n] = now;
+        if (h > 0 && h < max) {
+            DWORD since = now - g_hurtAt[n];
+            if (h > max * LOW_HEALTH) {
+                if (since >= 2000) h = max;
+            } else if (since >= 3000 && now - g_regenAt[n] >= 50) {
+                h = h + max / 10 < max ? h + max / 10 : max;
+                g_regenAt[n] = now;
+            }
+            if (h != *(int*)(Entity(n) + GE_HEALTH)) SetHealth(n, h);
+        }
+        g_lastHealth[n] = h;
+    }
+}
+
+// numero de material (configstrings de materiales: indices de string u16 en 0x815420, desde 0x6ed), 0 si no esta
+int MaterialIndex(const char* name)
+{
+    const uint16_t* cs = (const uint16_t*)0x815420 + 0x6ed;
+    for (int i = 1; i < 0x80 && cs[i]; ++i)
+        if (!_stricmp((const char*)(*(uintptr_t*)SL_STRINGS + 4 + cs[i] * 8), name)) return i;
+    return 0;
+}
+
+// antes de armar el snapshot del remoto n: la sangre de su HUD titila (como redFlashingOverlay, cada 0,8 s) si su vida
+// esta por debajo del 35%; si no, no se ve
+void RemoteHealthOverlay(int n)
+{
+    int mat = MaterialIndex("overlay_low_health");
+    if (!mat) return;
+    int h = *(int*)(Entity(n) + GE_HEALTH), max = *(int*)(Entity(n) + GE_MAXHEALTH);
+    float t = (GetTickCount() % 800) / 800.0f;
+    uint8_t alpha = max > 0 && h <= max * LOW_HEALTH ? (uint8_t)(255 * (0.5f + 0.5f * fabsf(1 - 2 * t))) : 0;
+    for (int i = 0; i < HUD_ELEMS; ++i) {
+        uint8_t* e = GClient(n) + PS_HUD + i * HUD_SIZE;
+        if (!*(int*)e) break;
+        if (*(int*)(e + HE_MATERIAL) != mat) continue;
+        e[HE_ALPHA] = alpha;
+        *(int*)(e + HE_FADE_TIME) = 0;  // sin el desvanecido que arranco el script del host
+    }
+}
+
 // prueba: coop2hurt <jugador 1-4> [dano] -> G_Damage del mundo sobre ese jugador
 void Cmd_Hurt()
 {
@@ -1574,6 +1636,7 @@ void HostSendSnapshots()
         if (!g_remote[n].active || *(int*)(GClient(n) + GC_CONNECTED) != 2) continue;
         uint8_t* cl = Client(n);
         *(int*)(GClient(n) + PS_CLIENTNUM) = n;
+        RemoteHealthOverlay(n);
         static uint8_t data[SNAP_MAX];
         Msg m{0, data, SNAP_MAX, 0, 0, 0};
         uint8_t* a = cl;
@@ -2046,6 +2109,7 @@ extern "C" int __cdecl Cod2_Snapshot()
         float dt = last ? (now - last) / 1000.0f : 0.05f;
         last = now;
         HostDowned(dt > 0.2f ? 0.2f : dt);
+        HostRemoteHealth();
         HostBodies();
         PlayersAsBodies(true);  // Cod2_AfterSnapshot lo deshace despues del snapshot local
         HostSendSnapshots();
