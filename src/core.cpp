@@ -890,8 +890,9 @@ void FreeOwnTree(uint8_t* tree)
 }
 
 // Al recargar el mapa los arboles propios no se liberan con el DObj (el servidor local corre un frame mas y los
-// usa): se guardan y se liberan con el mapa nuevo cargado (JoinerHijack). UO suelta sus infos ya (CoD1 las limpia al
-// cargar el mapa).
+// usa): se guardan y se liberan con el mapa nuevo cargado (JoinerHijack). Sus infos se sueltan ya: CoD1 no las limpia
+// al cargar (checkpoint o nivel nuevo), y con las del mapa anterior el que se une se cerraba con "exceeded maximum
+// number of anim info" al rato de recargar (issue #10).
 uint8_t* g_oldTrees[g::MAX_GENTITIES];
 int g_oldTreeCount;
 void KeepOldTrees()
@@ -899,7 +900,7 @@ void KeepOldTrees()
     for (int e = 0; e < g::MAX_GENTITIES; ++e) {
         uint8_t* tree = S->ownTree[e];
         if (!tree || g_oldTreeCount >= g::MAX_GENTITIES) continue;
-        if (g::uo && XAnimLoaded(*(uint8_t**)tree)) FreeTreeInfos(tree);
+        if (XAnimLoaded(*(uint8_t**)tree)) FreeTreeInfos(tree);
         g_oldTrees[g_oldTreeCount++] = tree;
     }
 }
@@ -908,6 +909,24 @@ void FreeOldTrees()
     if (g_oldTreeCount) Log("joiner: libero %d arboles del mapa anterior", g_oldTreeCount);
     for (int i = 0; i < g_oldTreeCount; ++i) free(g_oldTrees[i]);
     g_oldTreeCount = 0;
+}
+
+// Al unirse: los soldados que el nivel local alcanzo a crear antes de congelarse tienen sus infos de animacion en el
+// pool del juego (~2048), y esas infos no se soltaban hasta cambiar de mapa. Con las del host encima, en niveles con
+// muchos soldados (redsquare) el que se une se cerraba con "exceeded maximum number of anim info" (issue #10). El
+// juego local ya no anima a nadie: se sueltan (el arbol queda sin infos, como recien creado).
+void FreeLocalAnimInfos()
+{
+    auto inUse = [] { return g::uo ? -1 : *(int*)g::xanimInfo; };  // CoD1: infos en uso en 0xa6d000 (ver 0x47d2fd)
+    int trees = 0, before = inUse();
+    for (int e = 0; e < g::MAX_GENTITIES; ++e) {
+        uint8_t* d = g::serverObjMap[e] ? g::ServerDObj(e) : nullptr;
+        uint8_t* tree = d ? *(uint8_t**)d : nullptr;
+        if (!tree || tree == S->ownTree[e] || !XAnimLoaded(*(uint8_t**)tree)) continue;
+        FreeTreeInfos(tree);
+        ++trees;
+    }
+    Log("joiner: infos de animacion del nivel local soltadas (%d arboles, %d -> %d en uso)", trees, before, inUse());
 }
 
 void JoinerFreeDObj(int e)
@@ -2472,6 +2491,7 @@ void JoinerHijack()
         return;
     }
     FreeOldTrees();
+    FreeLocalAnimInfos();
     SaveLocalStates();                             // antes de que M_ENTS los pise (se reponen al cerrar el mapa local)
     S->frozen = true;                              // el servidor local queda solo para colision y assets
     HookVmCall(true);
