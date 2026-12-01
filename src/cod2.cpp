@@ -241,6 +241,9 @@ struct Packet {
     template <class T> void Put(const T& v) { Put(&v, sizeof v); }
     void Send(const sockaddr_in& to) const
     {
+        static int biggest[256];  // registro: el mas grande de cada tipo (de a saltos de 512 bytes)
+        uint8_t type = buf[sizeof MAGIC];
+        if (len > biggest[type] + 512) biggest[type] = len, Log("red: paquete '%c' de %d bytes", type, len);
         if (steam::IsAddr(to)) steam::Send(steam::IdOf(g_steamPeer, to), buf, len);
         else sendto(g_sock, (const char*)buf, len, 0, (const sockaddr*)&to, sizeof to);
     }
@@ -394,6 +397,23 @@ uint32_t DObjSig(const uint8_t* d)
     return h ? h : 1;
 }
 
+// XAnim de cada animtree cargado (scrAnimPub.xanim_lookup [2][128], ver 0x46e56d; +4 cantidad de nodos; el nombre en
+// +0 queda en 0 en este exe). Su lugar en la tabla sale del orden en que el nivel carga sus scripts: es el mismo en
+// cualquier PC con el mismo mapa, la direccion no (otro idioma, la version de Steam, otra configuracion).
+constexpr uintptr_t XANIM_LOOKUP = 0x82d4dc;
+constexpr int XANIM_SLOTS = 256, NO_SLOT = 0xffff;
+int XAnimSlot(const uint8_t* xanim)
+{
+    for (int i = 0; xanim && i < XANIM_SLOTS; ++i)
+        if (((uint8_t**)XANIM_LOOKUP)[i] == xanim) return i;
+    return NO_SLOT;
+}
+
+// Paquetes propios de a lo sumo ~1200 bytes, como M_ENTS (CoD1: 1400): por internet uno mas grande va partido en
+// fragmentos de IP, y hay routers que los tiran. Los de modelos y animaciones llegaban a 16 KB: con los fragmentos
+// perdidos el que se une se quedaba sin animaciones (soldados en pose de T, issue #13).
+constexpr int MOD_PACKET = 1200;
+
 // host, despues de armar el snapshot del jugador n (lista de entidades en 0x8224a4, cantidad en 0x8224a0)
 void HostSendDObjs(int n)
 {
@@ -423,7 +443,7 @@ void HostSendDObjs(int n)
                 idx[k] = (uint8_t)m;
             }
             if (ok) {
-                if (dp.len + 64 > (int)sizeof dp.buf) flush(dp, M_DOBJ);
+                if (dp.len + 12 + 64 + 2 * MAX_MODELS_PER > MOD_PACKET) flush(dp, M_DOBJ);
                 uint8_t* tree = d ? *(uint8_t**)d : nullptr;
                 uint8_t* xanim = tree ? *(uint8_t**)tree : nullptr;
                 dp.Put<uint16_t>((uint16_t)e);
@@ -431,6 +451,7 @@ void HostSendDObjs(int n)
                 dp.Put<uint8_t>(d ? d[0x1a] : 0);
                 dp.Put(xanim);
                 dp.Put<int>(xanim ? *(int*)(xanim + 4) : 0);
+                dp.Put<uint16_t>((uint16_t)XAnimSlot(xanim));
                 dp.Put(idx, nm);
                 if (nm) dp.Put(d + 0x3c, nm);
                 g_dobjSig[n][e] = sig;
@@ -442,7 +463,7 @@ void HostSendDObjs(int n)
         int size = *(int*)(*(uint8_t**)tree + 4);
         int used = 0;
         for (int a = 0; a < size; ++a) used += *(uint16_t*)(tree + 8 + a * 2) != 0;
-        if (ap.len + 4 + used * (2 + INFO_STATE_SIZE) > (int)sizeof ap.buf - 64) flush(ap, M_ANIM);
+        if (ap.len + 4 + used * (2 + INFO_STATE_SIZE) > MOD_PACKET) flush(ap, M_ANIM);
         ap.Put<uint16_t>((uint16_t)e);
         ap.Put<uint16_t>((uint16_t)used);
         for (int a = 0; a < size; ++a) {
@@ -569,14 +590,16 @@ __attribute__((noinline)) void CreateClientDObj(int e, const void* models, int c
                  : "ecx", "edx", "memory");
 }
 
+// El XAnim va por su lugar en la tabla de animtrees (XAnimSlot) y, si no esta ahi, por direccion. Solo por direccion
+// coincidia con los dos juegos en la misma PC: en otra, cada soldado quedaba sin arbol, en pose de T (issue #13).
 void JoinerApplyDObjs(const uint8_t* p, int len)
 {
     const uint8_t* end = p + len;
-    while (p + 12 <= end) {
+    while (p + 14 <= end) {
         int e = *(const uint16_t*)p, nm = p[2], noCollide = p[3];
-        uint8_t* xanim = *(uint8_t* const*)(p + 4);
-        int size = *(const int*)(p + 8);
-        p += 12;
+        uint8_t* hostXAnim = *(uint8_t* const*)(p + 4);
+        int size = *(const int*)(p + 8), slot = *(const uint16_t*)(p + 12);
+        p += 14;
         if (e >= MAX_ENTS || nm > MAX_MODELS_PER || p + nm * 2 > end) return;
         const uint8_t *idx = p, *parents = p + nm;
         p += nm * 2;
@@ -584,10 +607,14 @@ void JoinerApplyDObjs(const uint8_t* p, int len)
             if (ClientDObj(e)) FreeClientDObj(e);
             continue;
         }
-        // el XAnim se usa por direccion (el mismo mapa lo carga en el mismo lugar): se comprueba antes de usarlo
+        uint8_t* xanim = slot < XANIM_SLOTS ? ((uint8_t**)XANIM_LOOKUP)[slot] : hostXAnim;
+        static int told;
+        if (hostXAnim && told < 4) ++told, Log("joiner: animtree del host en el lugar %d (%p alla, %p aca)", slot, hostXAnim, xanim);
         if (xanim && (IsBadReadPtr(xanim, 8) || *(int*)(xanim + 4) != size)) {
             static int warned;
-            if (warned++ < 5) Log("joiner: el XAnim %p del host no coincide aca (entidad %d)", (void*)xanim, e);
+            if (warned++ < 5)
+                Log("joiner: el animtree del host (lugar %d, %p, %d nodos) no esta aca (entidad %d)", slot, (void*)hostXAnim,
+                    size, e);
             xanim = nullptr;
         }
         struct { void* model; const char* tag; int noCollide; } models[MAX_MODELS_PER];
@@ -1134,6 +1161,33 @@ void Cmd_Hurt()
     if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
     Cod2_GDamage(Entity(n), nullptr, nullptr, nullptr, nullptr, damage, 0, 0, 0);
     Log("coop2hurt %d %d -> vida %d", n + 1, damage, *(int*)(Entity(n) + GE_HEALTH));
+}
+
+// prueba: coop2bring <jugador 1-4> x y z -> lo lleva ahi (ps.origin, sin velocidad); coop2ammo <jugador> -> municion
+// de reserva (ps +0xf8) que no es cero y la marca de no recoger solo (gclient +0x86ac, setautopickup)
+void Cmd_Bring()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 5) return;
+    int n = atoi(argv[1]) - 1;
+    if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
+    float* o = (float*)(GClient(n) + PS_ORIGIN);
+    for (int i = 0; i < 3; ++i) o[i] = (float)atof(argv[2 + i]);
+    memset(GClient(n) + PS_VELOCITY, 0, 12);
+    Log("coop2bring %d -> %.0f %.0f %.0f", n + 1, o[0], o[1], o[2]);
+}
+void Cmd_Ammo()
+{
+    const char** argv = (const char**)0x6bb680;
+    int n = *(int*)0x6c0280 > 1 ? atoi(argv[1]) - 1 : 0;
+    if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
+    char buf[512];
+    const float* o = (const float*)(GClient(n) + PS_ORIGIN);
+    int len = snprintf(buf, sizeof buf, "coop2ammo %d en %.0f %.0f %.0f: sin recoger solo %d, municion", n + 1, o[0], o[1], o[2],
+                       *(int*)(GClient(n) + 0x86ac));
+    for (int w = 0; w < 128 && len < (int)sizeof buf - 16; ++w)
+        if (int a = *(int*)(GClient(n) + 0xf8 + w * 4)) len += snprintf(buf + len, sizeof buf - len, " %d:%d", w, a);
+    Log("%s", buf);
 }
 
 // prueba: coop2save -> punto de control como el savegame() de los scripts (0x4f3a30): autosave/<mapa> por
@@ -2054,6 +2108,8 @@ void RegisterCommands()
     Cmd_AddCommand("coop2join", Cmd_Join);
     Cmd_AddCommand("coop2leave", Cmd_Leave);
     Cmd_AddCommand("coop2hurt", Cmd_Hurt);
+    Cmd_AddCommand("coop2bring", Cmd_Bring);
+    Cmd_AddCommand("coop2ammo", Cmd_Ammo);
     Cmd_AddCommand("coop2save", Cmd_Save);
     Cmd_AddCommand("coop2joinsteam", Cmd_JoinSteam);
     if (!Dvar_FindVar("coop2_ip")) Cbuf_AddText("seta coop2_ip \"\"\n");
