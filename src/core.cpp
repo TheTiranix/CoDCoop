@@ -531,6 +531,8 @@ int NewWeapon(const Loadout& before, const Loadout& after)  // la primera arma q
 struct UseGive {
     int n;
     bool swapped;  // el host tiene puesto el equipo del remoto
+    int swapTime;  // sv_time al usarlo: el script corre en el proximo frame del servidor, no antes (issue #11)
+    int hostSelect;  // cg_weaponSelect del host: switchToWeapon del script la cambia (son las cvars del host)
     DWORD until;
     Loadout host, mine;
 } g_useGive;
@@ -1718,6 +1720,12 @@ int EntLinkTo(uint8_t* fn, uint8_t* ent, uint8_t* parent, const char* tag)
     asm volatile("push %2\n\tcall *%3\n\tadd $4, %%esp" : "+a"(r), "+c"(ent) : "r"(parent), "r"(fn) : "edx", "memory");
     return r;
 }
+bool HasClassname(uint8_t* ent, const char* name)  // classname (u16 del pool de strings) en +0x12e, UO +0x134
+{
+    uint16_t cls = *(uint16_t*)(ent + (g::uo ? 0x134 : 0x12e));
+    return cls && !strcmp(SafeStr((const char*)(g::sl_pool + cls * 8 + 4)), name);
+}
+
 void EntUnlink(uint8_t* fn, uint8_t* ent)
 {
     asm volatile("call *%1" : "+S"(ent) : "r"(fn) : "eax", "ecx", "edx", "memory");
@@ -1727,7 +1735,7 @@ void EntUnlink(uint8_t* fn, uint8_t* ent)
 // rastro del host: los ultimos lugares donde piso (en el suelo, ps+0x54 groundEntityNum != 0x7ff), asi que
 // se puede estar ahi sin calcular colisiones. Los caidos no se mueven (hay que ir a buscarlos) y los que van en un
 // vehiculo siguen al host por HostVehicles.
-constexpr float CATCHUP_DIST = 2000, CATCHUP_SECONDS = 10;
+constexpr float CATCHUP_DIST = 2000, CATCHUP_SECONDS = 10, FOLLOW_DIST = 400;
 constexpr int TRAIL = 40;  // ultimos lugares del host, uno cada 32 unidades que se movio
 float g_trail[TRAIL][3];
 int g_trailCount, g_trailNext;
@@ -1758,15 +1766,39 @@ void HostCatchUp(float dt)
         g_trailCount = 0;
         last = nullptr;
     }
-    if (!hostLinked && *(int*)(PlayerState(0) + g::PS_GROUNDENT) != 0x7ff && (!last || Dist2(last, host) > 32 * 32)) {
+    // el script movio al host de golpe (setorigin: dawnville, foy, bastogne2...): los remotos quedaban donde estaban,
+    // a veces fuera de la zona jugable (issue #16). Lo siguen en cuanto el host esta parado: en el suelo, o quieto
+    // 1 s (congelado por el script)
+    static float prevHost[3], jumpTime;
+    static bool follow[g::MAX_CLIENTS];
+    bool jumped = !hostLinked && Dist2(prevHost, host) > FOLLOW_DIST * FOLLOW_DIST;
+    if (jumped) {
+        g_trailCount = 0;
+        last = nullptr;
+        jumpTime = 0;
+    }
+    jumpTime = Dist2(prevHost, host) > 4 * 4 ? 0 : jumpTime + dt;
+    memcpy(prevHost, host, 12);
+    bool hostGround = *(int*)(PlayerState(0) + g::PS_GROUNDENT) != 0x7ff;
+    if (!hostLinked && hostGround && (!last || Dist2(last, host) > 32 * 32)) {
         memcpy(g_trail[g_trailNext], host, 12);
         g_trailNext = (g_trailNext + 1) % TRAIL;
         g_trailCount += g_trailCount < TRAIL;
     }
     for (int n = 1; n < g::MAX_CLIENTS; ++n) {
         float* o = (float*)(PlayerState(n) + 0x14);
-        bool distant = S->remote[n].active && PlayerInGame(n) && !S->downed[n] && !hostLinked &&
-                       !*(uint8_t**)(g::Entity(n) + g::GE_LINK) && Dist2(o, host) > CATCHUP_DIST * CATCHUP_DIST;
+        bool free = S->remote[n].active && PlayerInGame(n) && !S->downed[n] && !*(uint8_t**)(g::Entity(n) + g::GE_LINK);
+        if (jumped) follow[n] = free;  // solo los que ya estaban en juego (no los que retoma un checkpoint)
+        if (!free || hostLinked) follow[n] = false;
+        if (follow[n] && (hostGround || jumpTime >= 1)) {
+            follow[n] = false;
+            if (Dist2(o, host) > FOLLOW_DIST * FOLLOW_DIST) {
+                Log("jugador %d: el host se movio de golpe, aparece en su lugar (%.0f %.0f %.0f)", n, host[0], host[1],
+                    host[2]);
+                MoveRemote(n, host);
+            }
+        }
+        bool distant = free && !hostLinked && Dist2(o, host) > CATCHUP_DIST * CATCHUP_DIST;
         g_farTime[n] = distant ? g_farTime[n] + dt : 0;
         if (g_farTime[n] < CATCHUP_SECONDS) continue;
         // el punto mas nuevo del rastro que no quede encima del host ni de otro jugador
@@ -1807,6 +1839,7 @@ void PlaceJoined(int n)
 
 uint8_t* g_linkFailed[g::MAX_CLIENTS];
 uint8_t* g_weaponTried[g::MAX_CLIENTS];
+uint8_t* g_riding[g::MAX_CLIENTS];  // el vehiculo al que HostVehicles engancho a cada remoto
 
 void HostVehicles()
 {
@@ -1814,6 +1847,8 @@ void HostVehicles()
     if (!game || !CoopActive()) return;
     uint8_t* hostLink = *(uint8_t**)(g::Entity(0) + g::GE_LINK);
     uint8_t* parent = hostLink ? *(uint8_t**)hostLink : nullptr;
+    // una torreta no es un vehiculo: el remoto quedaba en la torreta del host y el host trabado (bomber, issue #16)
+    if (parent && HasClassname(parent, "misc_turret")) parent = nullptr;
     static uint8_t* lastParent;
     static DWORD parentSince;  // desde cuando el host va en este vehiculo
     if (parent != lastParent) lastParent = parent, parentSince = GetTickCount();
@@ -1823,7 +1858,10 @@ void HostVehicles()
     *currentVM = g::gvm;
     g::inGameCall = 1;
     for (int n = 1; n < g::MAX_CLIENTS; ++n) {
-        if (!S->remote[n].active || !PlayerInGame(n)) continue;
+        if (!S->remote[n].active || !PlayerInGame(n)) {
+            g_riding[n] = nullptr;
+            continue;
+        }
         uint8_t* ent = g::Entity(n);
         uint8_t* link = *(uint8_t**)(ent + g::GE_LINK);
         // pasajero con las manos vacias (tanques: el host no tiene arma de infanteria): un arma del nivel
@@ -1843,16 +1881,20 @@ void HostVehicles()
                 else Log("jugador %d: el nivel no tiene armas de infanteria cargadas", n);
             }
         }
-        if ((link ? *(uint8_t**)link : nullptr) == parent) continue;
-        if (link) {
-            EntUnlink(game + g::G_ENTUNLINK, ent);
+        // el script borro aquello a lo que iban enganchados (el planeador de pegasusnight, el script_origin del
+        // tanque de noville) y el juego los solto donde estaban: fuera del mapa o dentro del tanque (issue #16)
+        bool dropped = !link && g_riding[n] && g_riding[n] != parent;
+        if (dropped) g_riding[n] = nullptr;
+        if (!dropped && (link ? *(uint8_t**)link : nullptr) == parent) continue;
+        if (link) EntUnlink(game + g::G_ENTUNLINK, ent), g_riding[n] = nullptr;
+        if (link || dropped) {
             if (!parent) {  // el host se bajo: a su lado (los jugadores no chocan); en su asiento quedaba trabado
                 const float* h = (const float*)(PlayerState(0) + 0x14);  // en la colision del vehiculo (bastogne1)
                 memcpy(PlayerState(n) + 0x14, h, 12);
                 memset(PlayerState(n) + 0x20, 0, 12);  // velocidad
                 memcpy(ent + g::GE_ORIGIN, h, 12);
             }
-            Log("jugador %d: se baja del vehiculo", n);
+            Log("jugador %d: se baja del vehiculo%s", n, dropped ? " (el juego lo solto)" : "");
         }
         if (!parent || g_linkFailed[n] == parent) continue;
         // al costado del host (derecha, izquierda, atras) y enganchado desde ahi
@@ -1871,6 +1913,7 @@ void HostVehicles()
         if (EntLinkTo(game + g::G_ENTLINKTO, ent, parent, tag)) {
             ((void(__cdecl*)(uint8_t*, int))(game + g::G_SETLINKOFFSET))(ent, 0);
             Log("jugador %d: sube al vehiculo del host (entidad %d, tag '%s')", n, *(uint16_t*)(parent + 6), tag);
+            g_riding[n] = parent;
         } else {
             g_linkFailed[n] = parent;  // no reintentar con el mismo padre en cada frame
             Log("jugador %d: no se pudo enganchar al vehiculo del host", n);
@@ -1882,14 +1925,34 @@ void HostVehicles()
 
 // ver UseGive: al final del frame el resultado del script pasa al remoto y el host recupera su equipo; un arma que el
 // host gana justo despues tambien es del remoto
+void RestoreHostSelect(const UseGive& u)
+{
+    if (CvarInt("cg_weaponSelect") == u.hostSelect) return;
+    char v[16];
+    snprintf(v, sizeof v, "%d", u.hostSelect);
+    g::Cvar_Set("cg_weaponSelect", v);
+}
+
 void HostUseGive()
 {
     UseGive& u = g_useGive;
     if (u.swapped) {
+        // se devuelve cuando el script ya cambio las armas (o a los 200 ms si no hizo nada): el "trigger" lo atiende
+        // uno o dos frames del servidor despues, y devolverlo antes hacia que el script de la caja corriera sobre el
+        // equipo del host (tiraba una copia de su arma y el remoto no recibia nada, issue #11)
+        // Si solo saco armas, se espera a que las devuelva (caja con un Panzerfaust ya en la mano: takeWeapon,
+        // "wait 0.1", giveWeapon; con el equipo del host, de dos armas, ese giveWeapon no hacia nada)
+        const uint32_t* now = (const uint32_t*)(PlayerState(0) + g::PS_WEAPONS);
+        const uint32_t* mine = (const uint32_t*)(u.mine.data + g::PS_WEAPONS - g::PS_AMMO);
+        bool same = true, gained = false;
+        for (int i = 0; i < g::MAX_WEAPONS / 32; ++i) same &= now[i] == mine[i], gained |= (now[i] & ~mine[i]) != 0;
+        int waited = g::sv_time - u.swapTime;
+        if ((same && waited < 200) || (!same && !gained && waited < 500)) return;
         u.swapped = false;
         Loadout after;
         ReadLoadout(PlayerState(0), after);
         WriteLoadout(PlayerState(0), u.host);
+        RestoreHostSelect(u);
         if (!S->remote[u.n].active || !PlayerInGame(u.n)) {
             u.until = 0;
             return;
@@ -1914,6 +1977,7 @@ void HostUseGive()
     int w = NewWeapon(u.host, now);
     if (!w || !game) return;
     WriteLoadout(PlayerState(0), u.host);
+    RestoreHostSelect(u);
     uint8_t* prevVM = g::currentVM;
     int prevIn = g::inGameCall;
     g::currentVM = g::gvm;
@@ -2114,6 +2178,33 @@ _Hook_TouchPass:
 )");
 extern "C" void Hook_TouchPass();
 
+// Recoger un arma (Pickup_Weapon, llamada en CoD1 RVA 0x1b046 / UO 0x1d232) termina en una funcion (CoD1 0xb7b0 / UO
+// 0xc600, esi = arma) que pone las cvars cg_weaponSelect y cg_weaponSelectTime para que el cliente cambie a esa arma. En
+// el SP esas cvars son las del host: si un remoto agarraba un arma que el host tambien tenia, el host la sacaba. Con
+// un remoto (edi = quien recoge) la llamada no se hace.
+extern "C" void* g_weaponSelectFn;
+void* g_weaponSelectFn;
+asm(R"(
+.intel_syntax noprefix
+.globl _Hook_PickupSelect
+_Hook_PickupSelect:
+    push eax
+    push ecx
+    push edx
+    push edi
+    call _RemotePlayer
+    add esp, 4
+    test eax, eax
+    pop edx
+    pop ecx
+    pop eax
+    jnz 1f
+    jmp dword ptr [_g_weaponSelectFn]
+1:  ret
+.att_syntax
+)");
+extern "C" void Hook_PickupSelect();
+
 extern "C" void __cdecl UseTriggerBy(uint8_t* trigger, uint8_t* player);
 extern "C" void* g_clGetUserCmdTramp;
 void* g_clGetUserCmdTramp;
@@ -2164,8 +2255,11 @@ void HookUsercmd(bool on)
 const uint32_t NODE_OWNER_RVA = g::uo ? 0x524d0 : 0x4dd50;
 const uint8_t kNodeOwnerPrologue[6] = {0x8B, 0x43, 0x04, 0x8B, 0x48, uint8_t(g::uo ? 0x44 : 0x40)};
 const uint32_t G_TRIGGER_RVA = g::uo ? 0x47450 : 0x43810;
+extern "C" void* g_useByTramp;
+extern "C" void Hook_UseBy();
 uint8_t g_triggerSaved[8];  // prologo de G_Trigger tal como quedo reubicado en esta carga del modulo
 const uint32_t TOUCH_CALL_RVA = g::uo ? 0x14330 : 0x1285c, TOUCH_PASS_RVA = g::uo ? 0x136d0 : 0x11c10;
+const uint32_t PICKUP_SELECT_CALL_RVA = g::uo ? 0x1d232 : 0x1b046, WEAPON_SELECT_RVA = g::uo ? 0xc600 : 0xb7b0;
 
 void HookLoad(uint8_t* game, bool on)
 {
@@ -2205,11 +2299,23 @@ void HookDamage(bool on)
             g_triggerTramp = hook::Inline((uintptr_t)trig, (void*)Hook_Trigger, 8);
             Log("disparadores del nivel: los activa solo el host");
         }
+        // useby: "movzx ecx, word [esi+6]; push 0" con esi = quien usa (ver UseByUser)
+        uint8_t* useBy = game + (g::uo ? 0x3591c : 0x325ec);
+        if (!memcmp(useBy, "\x0F\xB7\x4E\x06\x6A\x00", 6)) {
+            g_useByTramp = hook::Inline((uintptr_t)useBy, (void*)Hook_UseBy, 6);
+            Log("useby: el remoto que activo el disparador usa lo que el script le da al host");
+        }
         uint8_t* call = game + TOUCH_CALL_RVA;
         if (call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == game + TOUCH_PASS_RVA) {
             g_touchPassFn = game + TOUCH_PASS_RVA;
             hook::PatchRel32((uintptr_t)call, (void*)Hook_TouchPass);
             Log("disparadores del nivel: el remoto no los pisa");
+        }
+        uint8_t* pick = game + PICKUP_SELECT_CALL_RVA;
+        if (pick[0] == 0xE8 && pick + 5 + *(int32_t*)(pick + 1) == game + WEAPON_SELECT_RVA) {
+            g_weaponSelectFn = game + WEAPON_SELECT_RVA;
+            hook::PatchRel32((uintptr_t)pick, (void*)Hook_PickupSelect);
+            Log("armas recogidas: las de un remoto no le cambian el arma al host");
         }
         uint8_t* fn = game + G_DAMAGE_RVA;
         if (memcmp(fn, kGDamagePrologue, sizeof kGDamagePrologue) != 0) {
@@ -2230,9 +2336,14 @@ void HookDamage(bool on)
         HookLoad(game, false);
         if (game[NODE_OWNER_RVA] == 0xE9) hook::Write((uintptr_t)(game + NODE_OWNER_RVA), kNodeOwnerPrologue, 6);
         if (game[G_TRIGGER_RVA] == 0xE9 && g_triggerSaved[0]) hook::Write((uintptr_t)(game + G_TRIGGER_RVA), g_triggerSaved, 8);
+        uint8_t* useBy = game + (g::uo ? 0x3591c : 0x325ec);
+        if (useBy[0] == 0xE9) hook::Write((uintptr_t)useBy, "\x0F\xB7\x4E\x06\x6A\x00", 6);
         uint8_t* call = game + TOUCH_CALL_RVA;
         if (call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == (uint8_t*)Hook_TouchPass)
             hook::PatchRel32((uintptr_t)call, game + TOUCH_PASS_RVA);
+        uint8_t* pick = game + PICKUP_SELECT_CALL_RVA;
+        if (pick[0] == 0xE8 && pick + 5 + *(int32_t*)(pick + 1) == (uint8_t*)Hook_PickupSelect)
+            hook::PatchRel32((uintptr_t)pick, game + WEAPON_SELECT_RVA);
     }
 }
 
@@ -2532,19 +2643,50 @@ extern "C" void __cdecl UseTriggerBy(uint8_t* trigger, uint8_t* player)
     WriteLoadout(g::PlayerState(0), u.mine);
     u.n = n;
     u.swapped = true;
+    u.swapTime = g::sv_time;
+    u.hostSelect = CvarInt("cg_weaponSelect");
     u.until = GetTickCount() + 700;
     Log("jugador %d usa un disparador (%d): el script corre con su equipo", n,
         (int)(trigger - g::sv_gentities) / g::sv_gentitySize);
     CallTrigger(g_triggerTramp, trigger, player);
 }
 
+// ent useby(level.player) despues de que un remoto uso el disparador (bomber: "use_tg_turret waittill trigger;
+// tg_turret useby(level.player)" subia al host a la torreta que eligio el remoto, issue #16): la usa el remoto
+extern "C" uint8_t* __cdecl UseByUser(uint8_t* user, uint8_t* target)
+{
+    const UseGive& u = g_useGive;
+    if (!user || user != g::Entity(0) || !u.until || (int)(GetTickCount() - u.until) > 0) return user;
+    if (!S->remote[u.n].active || !PlayerInGame(u.n)) return user;
+    Log("useby del script sobre el host (entidad %d): lo usa el jugador %d, que activo el disparador",
+        target ? (int)(target - g::sv_gentities) / g::sv_gentitySize : -1, u.n);
+    return g::Entity(u.n);
+}
+extern "C" void* g_useByTramp;
+void* g_useByTramp;
+asm(R"(
+.intel_syntax noprefix
+.globl _Hook_UseBy
+_Hook_UseBy:
+    push eax
+    push ecx
+    push edx
+    push edi
+    push esi
+    call _UseByUser
+    add esp, 8
+    mov esi, eax
+    pop edx
+    pop ecx
+    pop eax
+    jmp dword ptr [_g_useByTramp]
+.att_syntax
+)");
+extern "C" void Hook_UseBy();
+
 // Paso de disparadores del remoto (ver Hook_TouchPass): el del juego no corre para el, solo "Usar" en un trigger_use
 // en el que este parado, como el host (al apretar, no mientras lo mantiene). usercmd del cliente +0x34 botones, 0x40 usar.
-bool IsUseTrigger(uint8_t* ent)  // classname (u16 del pool de strings) en +0x12e, UO +0x134
-{
-    uint16_t cls = *(uint16_t*)(ent + (g::uo ? 0x134 : 0x12e));
-    return cls && !strcmp(SafeStr((const char*)(g::sl_pool + cls * 8 + 4)), "trigger_use");
-}
+bool IsUseTrigger(uint8_t* ent) { return HasClassname(ent, "trigger_use"); }
 
 extern "C" int __cdecl RemoteTouchPass(uint8_t* ent)
 {
@@ -3207,6 +3349,50 @@ void Cmd_CoopCmd()
 
 // prueba: coopuses -> trigger_use del nivel con su caja (r.absmin/absmax, antes de r.currentOrigin); coopuse <n> <ent>
 // -> el jugador n usa ese disparador (como el juego al apretar Usar, ver UseTriggerBy)
+// prueba: coopfind <nombre> -> entidades con ese classname o targetname (+0x182, UO +0x18a): origen y caja
+void Cmd_CoopFind()
+{
+    if (!g::sv_gentities || g::cmd_argc < 2) return;
+    const char* want = g::Argv(1);
+    for (int e = 0; e < g::sv_numEntities; ++e) {
+        uint8_t* ent = g::Entity(e);
+        uint16_t tn = *(uint16_t*)(ent + (g::uo ? 0x18a : 0x182));
+        const char* target = tn ? SafeStr((const char*)(g::sl_pool + tn * 8 + 4)) : "";
+        if (!HasClassname(ent, want) && strcmp(target, want)) continue;
+        const float* o = (const float*)(ent + g::GE_ORIGIN);
+        const float* mn = (const float*)(ent + g::GE_ORIGIN - 24);
+        Log("coopfind %s: %d en (%.0f %.0f %.0f), caja (%.0f %.0f %.0f) - (%.0f %.0f %.0f)", want, e, o[0], o[1], o[2],
+            mn[0], mn[1], mn[2], mn[3], mn[4], mn[5]);
+    }
+}
+
+// prueba: coopload -> arma en la mano y armas de cada jugador, cg_weaponSelect del host y armas tiradas en el piso
+void Cmd_CoopLoad()
+{
+    if (!g::sv_gentities) return;
+    for (int n = 0; n < g::MAX_CLIENTS; ++n) {
+        if (n && !PlayerInGame(n)) continue;
+        Loadout l;
+        ReadLoadout(PlayerState(n), l);
+        char list[256];
+        int len = 0;
+        for (int w = 1; w < g::MAX_WEAPONS && len < 240; ++w)
+            if (HasWeapon(l, w)) len += snprintf(list + len, sizeof list - len, " %d", w);
+        list[len] = 0;
+        Log("carga %d: en la mano %d, armas%s", n, l.weapon, list);
+    }
+    int ground = 0;
+    for (int e = g::MAX_CLIENTS; e < g::sv_numEntities; ++e) {
+        uint16_t cls = *(uint16_t*)(g::Entity(e) + (g::uo ? 0x134 : 0x12e));
+        const char* name = cls ? SafeStr((const char*)(g::sl_pool + cls * 8 + 4)) : "";
+        if (strncmp(name, "weapon_", 7)) continue;
+        const float* o = (const float*)(g::Entity(e) + g::GE_ORIGIN);
+        Log("piso %d: %s (%.0f %.0f %.0f)", e, name, o[0], o[1], o[2]);
+        ++ground;
+    }
+    Log("carga: cg_weaponSelect %d, %d armas en el piso", CvarInt("cg_weaponSelect"), ground);
+}
+
 void Cmd_CoopUses()
 {
     uint8_t* game = (uint8_t*)GetModuleHandleA(g::GameDll());
@@ -3217,6 +3403,38 @@ void Cmd_CoopUses()
         const float* mn = (const float*)(ent + g::GE_ORIGIN - 24);
         Log("trigger_use %d: (%.0f %.0f %.0f) - (%.0f %.0f %.0f)", e, mn[0], mn[1], mn[2], mn[3], mn[4], mn[5]);
     }
+}
+// prueba (CoD1): cooppickup <n> <classname> [sin] -> el jugador n agarra con Usar la primera entidad con ese classname
+// (Touch_Item RVA 0x1b500, cdecl(objeto, jugador, 0); ent+0x12a = 1 como su envoltorio). Con "sin" la llamada corre sin
+// Hook_PickupSelect, como antes del arreglo.
+void Cmd_CoopPickup()
+{
+    uint8_t* game = (uint8_t*)GetModuleHandleA(g::GameDll());
+    int n = atoi(g::Argv(1));
+    const char* want = g::Argv(2);
+    bool raw = !strcmp(g::Argv(3), "sin");
+    if (!game || g::uo || n < 0 || n >= g::MAX_CLIENTS || !g::sv_gentities) return;
+    for (int e = g::MAX_CLIENTS; e < g::sv_numEntities; ++e) {
+        uint8_t* ent = g::Entity(e);
+        uint16_t cls = *(uint16_t*)(ent + 0x12e);
+        if (!cls || strcmp(SafeStr((const char*)(g::sl_pool + cls * 8 + 4)), want)) continue;
+        uint8_t* pick = game + PICKUP_SELECT_CALL_RVA;
+        if (raw) hook::PatchRel32((uintptr_t)pick, game + WEAPON_SELECT_RVA);
+        uint8_t* prevVM = g::currentVM;
+        int prevIn = g::inGameCall;
+        g::currentVM = g::gvm;
+        g::inGameCall = 1;
+        int before = CvarInt("cg_weaponSelect");
+        ent[0x12a] = 1;
+        ((void(__cdecl*)(uint8_t*, uint8_t*, int))(game + 0x1b500))(ent, g::Entity(n), 0);
+        Log("cooppickup %d: %s (entidad %d)%s: cg_weaponSelect del host %d -> %d", n, want, e, raw ? " sin el arreglo" : "",
+            before, CvarInt("cg_weaponSelect"));
+        g::currentVM = prevVM;
+        g::inGameCall = prevIn;
+        if (raw) hook::PatchRel32((uintptr_t)pick, (void*)Hook_PickupSelect);
+        return;
+    }
+    Log("cooppickup: no hay %s", want);
 }
 void Cmd_CoopUse()
 {
@@ -3305,7 +3523,7 @@ const CmdDef kCmds[] = {
     {"coophealth", Cmd_CoopHealth}, {"coopkill", Cmd_CoopKill}, {"cooplists", Cmd_CoopLists},
     {"cooprejoin", Cmd_CoopRejoin}, {"coopendlevel", Cmd_CoopEndLevel}, {"coopweapons", Cmd_CoopWeapons}, {"coopuiclick", Cmd_CoopUiClick}, {"coopnet", Cmd_CoopNet},
     {"coopjoinfriend", Cmd_CoopJoinFriend}, {"coopgive", Cmd_CoopGive}, {"coopleave", Cmd_CoopLeave},
-    {"coopuses", Cmd_CoopUses}, {"coopuse", Cmd_CoopUse},
+    {"coopuses", Cmd_CoopUses}, {"coopload", Cmd_CoopLoad}, {"coopfind", Cmd_CoopFind}, {"coopuse", Cmd_CoopUse}, {"cooppickup", Cmd_CoopPickup},
 };
 
 }  // namespace
