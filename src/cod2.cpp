@@ -1011,7 +1011,7 @@ void PlayersAsBodies(bool on)
 // gentity: +0x13c vida, +0x140 vida maxima; gclient +0x108 la vida que muestra el HUD.
 constexpr uintptr_t G_DAMAGE = 0x528050;
 constexpr int GE_HEALTH = 0x13c, GE_MAXHEALTH = 0x140, GC_HEALTH = 0x108;
-constexpr int BUTTON_USE = 8, REVIVE_DIST = 80;
+constexpr int BUTTON_USE = 8, REVIVE_DIST = 96;
 constexpr float REVIVE_SECONDS = 3;
 using GDamageFn = void(__cdecl*)(uint8_t*, uint8_t*, uint8_t*, float*, float*, int, int, int, int);
 GDamageFn g_gDamage;
@@ -1121,9 +1121,16 @@ void DownedCmd(uint8_t* cmd)
     cmd[0x18] = cmd[0x19] = cmd[0x1a] = 0;
 }
 
-// host, cada frame: un companero en pie cerca manteniendo Usar lo levanta
+// host, cada frame: un companero en pie cerca manteniendo Usar lo levanta. Entre PCs se cortaba a cada rato (issue
+// #13: intentos de 0,3-0,5 s, de soltar Usar un instante o salirse del radio, y cada corte volvia a cero): Usar cuenta
+// hasta REVIVE_USE_MS despues de soltarlo, y el avance se pierde recien tras REVIVE_RESET_MS sin nadie ayudando.
+constexpr DWORD REVIVE_USE_MS = 600, REVIVE_RESET_MS = 1500;
+DWORD g_useAt[MAX_CLIENTS], g_helpedAt[MAX_CLIENTS];
 void HostDowned(float dt)
 {
+    DWORD now = GetTickCount();
+    for (int m = 0; m < MAX_CLIENTS; ++m)
+        if (PlayerIn(m) && (*(int*)(Client(m) + CL_LASTUSERCMD + 4) & BUTTON_USE)) g_useAt[m] = now;
     for (int n = 0; n < MAX_CLIENTS; ++n) {
         if (!g_downed[n]) continue;
         if (!PlayerIn(n)) {
@@ -1136,14 +1143,18 @@ void HostDowned(float dt)
             if (m == n || !PlayerIn(m) || g_downed[m]) continue;
             const float* q = (const float*)(GClient(m) + PS_ORIGIN);
             float dx = o[0] - q[0], dy = o[1] - q[1], dz = o[2] - q[2];
-            if (dx * dx + dy * dy + dz * dz < REVIVE_DIST * REVIVE_DIST &&
-                (*(int*)(Client(m) + CL_LASTUSERCMD + 4) & BUTTON_USE))
-                helper = m;
+            if (dx * dx + dy * dy + dz * dz < REVIVE_DIST * REVIVE_DIST && now - g_useAt[m] < REVIVE_USE_MS) helper = m;
         }
         bool helped = helper >= 0;
         if (helped && g_reviveTime[n] == 0)
             Log("jugador %d levanta al %d (botones %x)", helper + 1, n + 1, *(int*)(Client(helper) + CL_LASTUSERCMD + 4));
-        g_reviveTime[n] = helped ? g_reviveTime[n] + dt : 0;
+        if (helped) {
+            g_reviveTime[n] += dt;
+            g_helpedAt[n] = now;
+        } else if (g_reviveTime[n] > 0 && now - g_helpedAt[n] > REVIVE_RESET_MS) {
+            Log("jugador %d: nadie lo levanta, se pierde el avance (%.1f s)", n + 1, g_reviveTime[n]);
+            g_reviveTime[n] = 0;
+        }
         if (g_reviveTime[n] >= REVIVE_SECONDS) {
             int max = *(int*)(Entity(n) + GE_MAXHEALTH);
             SetHealth(n, max > 1 ? max / 2 : 50);
@@ -1187,29 +1198,53 @@ void HostRemoteHealth()
     }
 }
 
-// numero de material (configstrings de materiales: indices de string u16 en 0x815420, desde 0x6ed), 0 si no esta
-int MaterialIndex(const char* name)
+// Recoger objetos (issue #13): el paso de toques (0x4e7320, EDI = entidad) lo corre G_RunFrame solo para el jugador del
+// SP ([0x1c60504] = entidad 0, llamada en 0x4da9af), asi que los remotos no agarraban granadas ni municion del piso.
+// Despues de cada frame se corre para cada remoto, con las condiciones del juego (0x4e8281..0x4e8299: gclient +0x8628
+// y +0x862c en 0, pm_type < 4) pero solo con objetos (eType 2, ver Cod2_TouchItemFilter): los disparadores del nivel
+// siguen siendo solo del host, como en CoD1.
+extern "C" {
+volatile uint8_t g_touchItemsOnly;
+}
+void HostRemoteTouch()
 {
-    const uint16_t* cs = (const uint16_t*)0x815420 + 0x6ed;
-    for (int i = 1; i < 0x80 && cs[i]; ++i)
+    for (int n = 1; n < MAX_CLIENTS; ++n) {
+        uint8_t* gc = GClient(n);
+        if (!g_remote[n].active || *(int*)(gc + GC_CONNECTED) != 2 || g_downed[n]) continue;
+        if (*(int*)(gc + 0x8628) || *(int*)(gc + 0x862c) || *(int*)(gc + 4) >= 4) continue;
+        uint8_t* ent = Entity(n);
+        g_touchItemsOnly = 1;
+        asm volatile("call *%1" : "+D"(ent) : "r"((uintptr_t)0x4e7320) : "eax", "ecx", "edx", "memory");
+        g_touchItemsOnly = 0;
+    }
+}
+
+// numero de un configstring (indices de string u16 en 0x815420): materiales desde 0x6ed (0x80), textos localizados
+// desde 0x4ed (0x200, sin el "&"); 0 si no esta
+int ConfigIndex(int first, int count, const char* name)
+{
+    const uint16_t* cs = (const uint16_t*)0x815420 + first;
+    for (int i = 1; i < count && cs[i]; ++i)
         if (!_stricmp((const char*)(*(uintptr_t*)SL_STRINGS + 4 + cs[i] * 8), name)) return i;
     return 0;
 }
 
 // antes de armar el snapshot del remoto n: la sangre de su HUD titila (como redFlashingOverlay, cada 0,8 s) si su vida
-// esta por debajo del 35%; si no, no se ve
+// esta por debajo del 35%; si no, no se ve. Lo mismo el cartel "GET TO COVER" del script (create_warning_elem).
+constexpr int HE_TEXT = 0x74;
 void RemoteHealthOverlay(int n)
 {
-    int mat = MaterialIndex("overlay_low_health");
-    if (!mat) return;
+    int mat = ConfigIndex(0x6ed, 0x80, "overlay_low_health"), text = ConfigIndex(0x4ed, 0x200, "GAME_GET_TO_COVER");
+    if (!mat && !text) return;
     int h = *(int*)(Entity(n) + GE_HEALTH), max = *(int*)(Entity(n) + GE_MAXHEALTH);
+    bool low = max > 0 && h <= max * LOW_HEALTH;
     float t = (GetTickCount() % 800) / 800.0f;
-    uint8_t alpha = max > 0 && h <= max * LOW_HEALTH ? (uint8_t)(255 * (0.5f + 0.5f * fabsf(1 - 2 * t))) : 0;
     for (int i = 0; i < HUD_ELEMS; ++i) {
         uint8_t* e = GClient(n) + PS_HUD + i * HUD_SIZE;
         if (!*(int*)e) break;
-        if (*(int*)(e + HE_MATERIAL) != mat) continue;
-        e[HE_ALPHA] = alpha;
+        if (mat && *(int*)(e + HE_MATERIAL) == mat) e[HE_ALPHA] = low ? (uint8_t)(255 * (0.5f + 0.5f * fabsf(1 - 2 * t))) : 0;
+        else if (text && *(int*)(e + HE_TEXT) == text) e[HE_ALPHA] = low ? 255 : 0;
+        else continue;
         *(int*)(e + HE_FADE_TIME) = 0;  // sin el desvanecido que arranco el script del host
     }
 }
@@ -1236,6 +1271,8 @@ void Cmd_Bring()
     float* o = (float*)(GClient(n) + PS_ORIGIN);
     for (int i = 0; i < 3; ++i) o[i] = (float)atof(argv[2 + i]);
     memset(GClient(n) + PS_VELOCITY, 0, 12);
+    memcpy(Entity(n) + 0xdc, o, 12);  // r.currentOrigin (el paso de toques busca con la entidad) y es.pos.trBase
+    memcpy(Entity(n) + 0x20, o, 12);
     Log("coop2bring %d -> %.0f %.0f %.0f", n + 1, o[0], o[1], o[2]);
 }
 void Cmd_Ammo()
@@ -1249,7 +1286,61 @@ void Cmd_Ammo()
                        *(int*)(GClient(n) + 0x86ac));
     for (int w = 0; w < 128 && len < (int)sizeof buf - 16; ++w)
         if (int a = *(int*)(GClient(n) + 0xf8 + w * 4)) len += snprintf(buf + len, sizeof buf - len, " %d:%d", w, a);
+    len += snprintf(buf + len, sizeof buf - len, ", cargador");  // +0x2f8 (las granadas van aca)
+    for (int w = 0; w < 128 && len < (int)sizeof buf - 16; ++w)
+        if (int a = *(int*)(GClient(n) + 0x2f8 + w * 4)) len += snprintf(buf + len, sizeof buf - len, " %d:%d", w, a);
     Log("%s", buf);
+}
+// prueba: coop2msg <cliente -1..3> <texto> -> aviso del juego ("gm") a ese cliente por SV_GameSendServerCommand
+void Cmd_Msg()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 3) return;
+    char text[256];
+    snprintf(text, sizeof text, "gm \"%s\"", argv[2]);
+    int c = atoi(argv[1]);
+    const char* t = text;
+    asm volatile("call *%2" : "+c"(c), "+a"(t) : "r"((uintptr_t)0x447740) : "edx", "memory");
+}
+// prueba: coop2touch <jugador 1-4> -> toca los objetos (eType 2, ent+0) a menos de 64 unidades como el paso de toques
+// (0x4e7320): manejador de toque de la tabla 0x5a573c + ent[+0x116] * 0x2c, cdecl (objeto, jugador, 1)
+void Cmd_Touch()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 2) return;
+    int n = atoi(argv[1]) - 1;
+    if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
+    const float* o = (const float*)(GClient(n) + PS_ORIGIN);
+    for (int e = MAX_CLIENTS; e < MAX_ENTS; ++e) {
+        uint8_t* ent = Entity(e);
+        if (ent[0] != 2) continue;
+        const float* p = (const float*)(ent + 0xdc);
+        float dx = p[0] - o[0], dy = p[1] - o[1], dz = p[2] - o[2];
+        if (dx * dx + dy * dy + dz * dz > 64 * 64) continue;
+        auto touch = *(void(__cdecl**)(uint8_t*, uint8_t*, int))(0x5a573c + ent[0x116] * 0x2c);
+        // por que se puede o no agarrar (0x4fad50: EAX = ps, ECX = objeto, pila = tocado; 0x4dcc00: ESI = ps, pila = arma)
+        const uint8_t* item = (const uint8_t*)0x5a66f8 + *(uint16_t*)(ent + 0x158) * 0x2c;
+        int type = *(const int*)(item + 0x1c), w = *(const int*)(item + 0x20);
+        const uint8_t* def = type == 1 && w > 0 && w < 128 ? ((const uint8_t**)0x1c64548)[w] : nullptr;
+        uint8_t* ps = GClient(n);
+        int grab, room = -1, has = def ? (*(uint32_t*)(ps + 0x518 + (w >> 5) * 4) >> (w & 31)) & 1 : -1;
+        {
+            uint8_t *a = ps, *c = ent;
+            asm volatile("push $1\n\tcall *%2\n\tadd $4, %%esp" : "+a"(a), "+c"(c) : "r"((uintptr_t)0x4fad50) : "edx", "memory");
+            grab = (int)(uintptr_t)a;
+        }
+        if (def) {
+            int r;
+            asm volatile("push %2\n\tcall *%3\n\tadd $4, %%esp" : "=a"(r) : "S"(ps), "g"(w), "r"((uintptr_t)0x4dcc00)
+                         : "ecx", "edx", "memory");
+            room = r;
+        }
+        Log("coop2touch %d: objeto %d a %.0f %.0f %.0f, manejador %p, tipo %d arma %d (%s, clase %d, +0x84 %d), la tiene %d,"
+            " lugar %d, se puede agarrar %d", n + 1, e, p[0], p[1], p[2], (void*)touch, type, w,
+            def && !IsBadReadPtr(*(const char* const*)def, 1) ? *(const char* const*)def : "?",
+            def ? *(const int*)(def + 0x7c) : -1, def ? *(const int*)(def + 0x84) : -1, has, room, grab);
+        if (touch) touch(ent, Entity(n), 1);
+    }
 }
 
 // prueba: coop2save -> punto de control como el savegame() de los scripts (0x4f3a30): autosave/<mapa> por
@@ -1393,8 +1484,8 @@ void HostUsercmd(const sockaddr_in& from, const uint8_t* cmd, int len)
 // Alcanzar al host (como en CoD1): un remoto a mas de CATCHUP_DIST durante CATCHUP_MS aparece en el rastro del host,
 // los ultimos lugares donde piso (ps+0x60 groundEntityNum != 0x7ff), uno cada 32 unidades. Tambien cubre el inicio de
 // niveles como moscow, donde el punto de inicio queda encerrado y el script sube al host a un camion.
-constexpr float CATCHUP_DIST = 800;
-constexpr DWORD CATCHUP_MS = 5000;
+constexpr float CATCHUP_DIST = 2000;  // como CoD1 (con 800 y 5 s traia de vuelta a los que se adelantaban, issue #13)
+constexpr DWORD CATCHUP_MS = 10000;
 constexpr int TRAIL = 40, PS_GROUNDENT = 0x60, GE_CURRENT_ORIGIN = 0xdc;
 float g_trail[TRAIL][3];
 int g_trailCount, g_trailNext;
@@ -1527,9 +1618,10 @@ void HostCatchUp()
     DWORD now = GetTickCount();
     for (int n = 1; n < MAX_CLIENTS; ++n) {
         float* o = (float*)(GClient(n) + PS_ORIGIN);
-        // recien entrado (20 s): el script del inicio del nivel suele mover al host enseguida; se lo sigue de cerca
+        // recien entrado (20 s): el script del inicio del nivel suele mover al host enseguida (un salto grande); se lo
+        // sigue antes. Con 300 unidades traia de vuelta al que caminaba un poco al empezar.
         bool fresh = now - g_joinedAt[n] < 20000;
-        float dist = fresh ? 300 : CATCHUP_DIST;
+        float dist = fresh ? 1000 : CATCHUP_DIST;
         DWORD wait = fresh ? 1000 : CATCHUP_MS;
         if (!g_remote[n].active || *(int*)(GClient(n) + GC_CONNECTED) != 2 || Dist2(o, host) < dist * dist ||
             LinkParent(n)) {  // enganchado a un vehiculo: viaja con el
@@ -2068,13 +2160,55 @@ bool AppendCommands(const uint8_t* block)
     return true;
 }
 
+// Avisos del juego a un jugador (SV_GameSendServerCommand 0x447740, reemplazada: ECX = cliente, EAX = texto): recoger
+// armas o municion, pistas de Usar, cambiar de arma ("sw"). El SP solo manda al cliente 0 o a todos (-1); los de 1..3
+// se tiraban. Los del cliente 0 son del host, pero su bloque de comandos les llega a los remotos y veian los avisos del
+// host (issue #13). Con remotos van marcados con HOST_ONLY: Cod2_Reliable le saca la marca al bloque del host y en la
+// copia para los remotos los cambia por un "print" vacio.
+constexpr char HOST_ONLY = '\x01';
+extern "C" void __cdecl Cod2_GameCommand(int client, const char* text)
+{
+    if (client < -1 || client > 0 || !text) return;
+    char marked[1024];
+    if (client == 0 && g_role == HOST && AnyRemote()) {
+        marked[0] = HOST_ONLY;
+        snprintf(marked + 1, sizeof marked - 1, "%s", text);
+        text = marked;
+    }
+    uint8_t* cl = client < 0 ? nullptr : Client(client);
+    const char* fmt = "%s";
+    asm volatile("push %1\n\tpush %2\n\tcall *%3\n\tadd $8, %%esp" : "+c"(cl) : "r"(text), "r"(fmt), "r"((uintptr_t)0x44a3b0)
+                 : "eax", "edx", "memory");
+}
+
+// comandos prev+1..seq de un bloque con la marca HOST_ONLY: para los remotos quedan en "print" (o vacios si no entra),
+// para el host se les saca la marca
+void ScrubHostOnly(uint8_t* b, int prev, int seq, bool forRemotes)
+{
+    const int* at = (const int*)(b + BLOCK_OFFSETS);
+    int room = BLOCK_OFFSETS - BLOCK_TEXT;
+    for (int i = prev + 1; i <= seq; ++i) {
+        int o = at[i & 0xff];
+        if (o < 0 || o >= room) continue;
+        char* t = (char*)b + BLOCK_TEXT + o;
+        if (t[0] != HOST_ONLY) continue;
+        size_t n = strnlen(t, room - o);
+        if (!forRemotes) memmove(t, t + 1, n);  // n bytes desde t + 1: el texto y su 0
+        else if (n >= 6) memcpy(t, "print", 6);
+        else t[0] = 0;
+    }
+}
+
 // SV_FinishFrame, antes de pasarle al cliente local los comandos del servidor (EBX = bloque). Devuelve el bloque a
 // pasar o 0 para no pasar nada.
 extern "C" uint8_t* __cdecl Cod2_Reliable(uint8_t* block)
 {
-    if (g_role == HOST && *(int*)(block + 4) != *(int*)(block + 8)) {  // comandos nuevos este frame
+    int prev = *(int*)(block + 8), seq = *(int*)(block + 4);
+    if (g_role == HOST && seq != prev) {  // comandos nuevos este frame
         if (g_blockSends <= 0 || !AppendCommands(block)) memcpy(g_block, block, BLOCK_SIZE);
         g_blockSends = 3;
+        ScrubHostOnly(g_block, prev, seq, true);
+        ScrubHostOnly(block, prev, seq, false);
     }
     if (g_role == JOINER && g_joined) return nullptr;  // los del juego local no; los del host en Cod2_Snapshot
     return block;
@@ -2174,6 +2308,8 @@ void RegisterCommands()
     Cmd_AddCommand("coop2hurt", Cmd_Hurt);
     Cmd_AddCommand("coop2bring", Cmd_Bring);
     Cmd_AddCommand("coop2ammo", Cmd_Ammo);
+    Cmd_AddCommand("coop2touch", Cmd_Touch);
+    Cmd_AddCommand("coop2msg", Cmd_Msg);
     Cmd_AddCommand("coop2save", Cmd_Save);
     Cmd_AddCommand("coop2joinsteam", Cmd_JoinSteam);
     if (!Dvar_FindVar("coop2_ip")) Cbuf_AddText("seta coop2_ip \"\"\n");
@@ -2380,7 +2516,7 @@ extern "C" int __cdecl Cod2_RunFrame(int partial, int limit)
     // pedia el tag de su DObj inexistente (0x4d7390 -> 0x447d30) y el juego se caia.
     if (g_staleLevel) return 1;
     int r = g_runFrame(partial, limit);
-    if (g_role == HOST) HostSquads();
+    if (g_role == HOST) HostSquads(), HostRemoteTouch();
     for (int n = 1; n < MAX_CLIENTS; ++n)
         if (!Entity(n)[GE_INUSE]) FreeSentientsOf(n);  // lugar de jugador libre (tambien tras cargar una partida)
     static uint8_t* lastParent;  // para el log: a que esta enganchado el host (scripts de vehiculos y cinematicas)
@@ -2506,6 +2642,27 @@ _Cod2_ComFrameStub:
     popad
     push 0x44f0a0
     ret
+.globl _Cod2_TouchItemFilter
+_Cod2_TouchItemFilter:
+    cmp byte ptr [ebx], 2
+    jne 1f
+    push 0x4e74f5
+    ret
+1:  cmp byte ptr [_g_touchItemsOnly], 0
+    jne 2f
+    push 0x4e7518
+    ret
+2:  push 0x4e75c3
+    ret
+.globl _Cod2_GameCommandStub
+_Cod2_GameCommandStub:
+    pushad
+    push eax
+    push ecx
+    call _Cod2_GameCommand
+    add esp, 8
+    popad
+    ret
 .globl _Cod2_FreeDObjStub
 _Cod2_FreeDObjStub:
     pushad
@@ -2524,6 +2681,8 @@ _Cod2_FreeDObjStub:
 .att_syntax
 )");
 extern "C" void Cod2_FreeDObjStub();
+extern "C" void Cod2_GameCommandStub();
+extern "C" void Cod2_TouchItemFilter();
 extern "C" void Cod2_ComFrameStub();
 extern "C" void Cod2_LocalThinkStub();
 extern "C" void Cod2_ReliableStub();
@@ -2679,6 +2838,16 @@ void Install()
         uint8_t jmp[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
         *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_GetEntMatch - (0x4fa0f6 + 5));
         hook::Write(0x4fa0f6, jmp, 7);
+    }
+    if (Expect(0x4e74f0, "\x80\x3b\x02\x75\x23", 5)) {  // paso de toques: con remotos solo objetos (HostRemoteTouch)
+        uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
+        *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_TouchItemFilter - (0x4e74f0 + 5));
+        hook::Write(0x4e74f0, jmp, 5);
+    }
+    if (Expect(0x447740, "\x83\xf9\xff\x75\x11", 5)) {  // SV_GameSendServerCommand -> Cod2_GameCommand
+        uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
+        *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_GameCommandStub - (0x447740 + 5));
+        hook::Write(0x447740, jmp, 5);
     }
     g_runFrame = (int(__cdecl*)(int, int))hook::Inline(G_RUN_FRAME, (void*)Cod2_RunFrame, 5);
     if (Expect(G_DAMAGE, "\x83\xec\x20\x53\x55", 5)) g_gDamage = (GDamageFn)hook::Inline(G_DAMAGE, (void*)Cod2_GDamage, 5);
