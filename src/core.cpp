@@ -2574,7 +2574,10 @@ void HostCheckReload()
     uint8_t* reloading = g::Cvar_FindVar("g_reloading");
     int value = reloading ? *(int*)(reloading + 0x20) : 0;
     if (value != 1 || !CoopActive()) return;
-    Log("host: mision fallida (g_reloading %d), se sueltan los remotos hasta que cargue el checkpoint", value);
+    // ui_deadquote dice por que fallo (el script la pone antes de missionFailed: salir de la zona, fuego amigo, un
+    // personaje muerto; si murio el jugador es una frase al azar)
+    Log("host: mision fallida (g_reloading %d, motivo '%s'), se sueltan los remotos hasta que cargue el checkpoint", value,
+        SafeStr(g::CvarString("ui_deadquote")));
     HostDropRemotes(g::CvarString("mapname"), false);
 }
 
