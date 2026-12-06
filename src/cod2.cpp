@@ -1149,6 +1149,17 @@ void HostDowned(float dt)
         if (helped && g_reviveTime[n] == 0)
             Log("jugador %d levanta al %d (botones %x)", helper + 1, n + 1, *(int*)(Client(helper) + CL_LASTUSERCMD + 4));
         if (helped) {
+            // barra de avance como en CoD1/UO (issue #13): un aviso al empezar y uno por segundo, para los dos
+            int before = (int)g_reviveTime[n];
+            if (g_reviveTime[n] == 0 || (int)(g_reviveTime[n] + dt) != before) {
+                constexpr int W = 15;
+                int done = (int)((g_reviveTime[n] + dt) / REVIVE_SECONDS * W);
+                done = done > W ? W : done;
+                char text[128];
+                snprintf(text, sizeof text, "^2Reviving player %d  ^2%.*s^7%.*s", n + 1, done, "|||||||||||||||", W - done,
+                         "|||||||||||||||");
+                Announce(false, text);
+            }
             g_reviveTime[n] += dt;
             g_helpedAt[n] = now;
         } else if (g_reviveTime[n] > 0 && now - g_helpedAt[n] > REVIVE_RESET_MS) {
@@ -1204,10 +1215,58 @@ void HostRemoteHealth()
 // y +0x862c en 0, pm_type < 4) pero solo con objetos (eType 2, ver Cod2_TouchItemFilter): los disparadores del nivel
 // siguen siendo solo del host, como en CoD1.
 extern "C" {
-volatile uint8_t g_touchItemsOnly;
+volatile uint8_t g_touchItemsOnly, g_skipItem;
+}
+// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados): un remoto no las
+// agarra, quedan para el host. El tutorial de moscow espera a que level.player tenga el Mosin de la mesa (hay uno
+// solo) y si se lo llevaba un remoto el nivel quedaba trabado (issue #13). Granadas y municion si.
+uint16_t g_mapItem[MAX_ENTS];  // objeto (ent+0x158) + 1 de cada arma que estaba al empezar el nivel
+void MarkMapItems()
+{
+    for (int e = 0; e < MAX_ENTS; ++e) {
+        uint8_t* ent = Entity(e);
+        g_mapItem[e] = e >= MAX_CLIENTS && ent[0] == 2 ? *(uint16_t*)(ent + 0x158) + 1 : 0;
+    }
+}
+// "Reiniciar nivel" es fast_restart (0x446f20): vuelve a empezar sin recargar el mapa y la tabla de sonidos del host
+// queda en otro orden que la del remoto, que si carga el mapa de cero. El remoto leia mal los sonidos en bucle de las
+// entidades y cortaba con "tried to blend between sound aliases 'weap_mg42_loop' and 'weap_mg42_loop_plr'" (issue
+// #13). Con remotos se carga el mapa de nuevo, como al empezar el nivel.
+extern "C" int __cdecl Cod2_FastRestart()
+{
+    bool remotes = false;
+    for (int n = 1; n < MAX_CLIENTS; ++n) remotes |= g_remote[n].active;
+    if (g_role != HOST || !remotes || !*MapName()) return 0;
+    char cmd[96];
+    snprintf(cmd, sizeof cmd, "map %s\n", MapName());
+    Log("host: reiniciar el nivel con remotos: se carga %s de nuevo", MapName());
+    Cbuf_AddText(cmd);
+    return 1;
+}
+
+extern "C" int __cdecl RemoteSkipItem(uint8_t* ent)
+{
+    int e = (int)(ent - Entity(0)) / GENTITY_SIZE;
+    uint16_t idx = *(uint16_t*)(ent + 0x158);
+    if (e < MAX_CLIENTS || e >= MAX_ENTS || g_mapItem[e] != idx + 1) return 0;
+    const uint8_t* item = (const uint8_t*)0x5a66f8 + idx * 0x2c;  // tipo +0x1c (1 = arma), arma +0x20
+    int w = *(const int*)(item + 0x20);
+    if (*(const int*)(item + 0x1c) != 1 || w <= 0 || w >= 128) return 0;
+    const uint8_t* def = ((const uint8_t**)0x1c64548)[w];
+    const char* name = def && !IsBadReadPtr(*(const char* const*)def, 1) ? *(const char* const*)def : "";
+    char low[64];
+    snprintf(low, sizeof low, "%s", name);
+    _strlwr(low);
+    if (strstr(low, "grenade") || strstr(low, "potato") || strstr(low, "granat") || strstr(low, "smoke")) return 0;
+    static int lastLogged = -1;
+    if (lastLogged != e) Log("arma del mapa %d (%s): la agarra solo el host", e, name);
+    lastLogged = e;
+    return 1;
 }
 void HostRemoteTouch()
 {
+    static DWORD marked;
+    if (marked != g_levelStart) marked = g_levelStart, MarkMapItems();
     for (int n = 1; n < MAX_CLIENTS; ++n) {
         uint8_t* gc = GClient(n);
         if (!g_remote[n].active || *(int*)(gc + GC_CONNECTED) != 2 || g_downed[n]) continue;
@@ -1465,6 +1524,14 @@ void HostUsercmd(const sockaddr_in& from, const uint8_t* cmd, int len)
         if (!g_remote[n].active || !SameAddr(g_remote[n].addr, from)) continue;
         if (len < USERCMD_SIZE || *(int*)(GClient(n) + GC_CONNECTED) != 2) return;
         memcpy(Client(n) + CL_LASTUSERCMD, cmd, USERCMD_SIZE);
+        // ps.commandTime del nivel anterior (cambio de nivel o reiniciarlo): el juego descarta los usercmds con hora
+        // menor y el remoto no se podia mover hasta reconectarse (demolition, issue #13)
+        int& commandTime = *(int*)GClient(n);
+        if (commandTime - *(const int*)cmd > 1000) {
+            Log("host: jugador %d con la hora de otro nivel (%d, usercmd %d): se corrige", n + 1, commandTime,
+                *(const int*)cmd);
+            commandTime = *(const int*)cmd - 50;
+        }
         if (g_downed[n]) DownedCmd(Client(n) + CL_LASTUSERCMD);
         ClientThink(n);
         ApplyRide(n);  // en un vehiculo: su lugar sobre el
@@ -2642,11 +2709,36 @@ _Cod2_ComFrameStub:
     popad
     push 0x44f0a0
     ret
+.globl _Cod2_FastRestartStub
+_Cod2_FastRestartStub:
+    pushad
+    call _Cod2_FastRestart
+    mov [esp+28], eax
+    popad
+    test eax, eax
+    jnz 5f
+    push 1
+    mov eax, 0x40ebf0
+    call eax
+    add esp, 4
+    push 0x446f2a
+    ret
+5:  ret
 .globl _Cod2_TouchItemFilter
 _Cod2_TouchItemFilter:
     cmp byte ptr [ebx], 2
     jne 1f
-    push 0x4e74f5
+    cmp byte ptr [_g_touchItemsOnly], 0
+    je 4f
+    pushad
+    push ebx
+    call _RemoteSkipItem
+    add esp, 4
+    mov byte ptr [_g_skipItem], al
+    popad
+    cmp byte ptr [_g_skipItem], 0
+    jne 2f
+4:  push 0x4e74f5
     ret
 1:  cmp byte ptr [_g_touchItemsOnly], 0
     jne 2f
@@ -2683,6 +2775,7 @@ _Cod2_FreeDObjStub:
 extern "C" void Cod2_FreeDObjStub();
 extern "C" void Cod2_GameCommandStub();
 extern "C" void Cod2_TouchItemFilter();
+extern "C" void Cod2_FastRestartStub();
 extern "C" void Cod2_ComFrameStub();
 extern "C" void Cod2_LocalThinkStub();
 extern "C" void Cod2_ReliableStub();
@@ -2838,6 +2931,11 @@ void Install()
         uint8_t jmp[7] = {0xE9, 0, 0, 0, 0, 0x90, 0x90};
         *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_GetEntMatch - (0x4fa0f6 + 5));
         hook::Write(0x4fa0f6, jmp, 7);
+    }
+    if (Expect(0x446f20, "\x6a\x01\xe8\xc9\x7c\xfc\xff", 7)) {  // fast_restart -> Cod2_FastRestart
+        uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
+        *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_FastRestartStub - (0x446f20 + 5));
+        hook::Write(0x446f20, jmp, 5);
     }
     if (Expect(0x4e74f0, "\x80\x3b\x02\x75\x23", 5)) {  // paso de toques: con remotos solo objetos (HostRemoteTouch)
         uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
