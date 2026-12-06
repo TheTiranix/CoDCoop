@@ -1553,6 +1553,7 @@ void HostUsercmd(const sockaddr_in& from, const uint8_t* cmd, int len)
 // niveles como moscow, donde el punto de inicio queda encerrado y el script sube al host a un camion.
 constexpr float CATCHUP_DIST = 2000;  // como CoD1 (con 800 y 5 s traia de vuelta a los que se adelantaban, issue #13)
 constexpr DWORD CATCHUP_MS = 10000;
+constexpr float FOLLOW_DIST = 400;  // el host salto mas que esto en un frame: lo movio el script (como CoD1)
 constexpr int TRAIL = 40, PS_GROUNDENT = 0x60, GE_CURRENT_ORIGIN = 0xdc;
 float g_trail[TRAIL][3];
 int g_trailCount, g_trailNext;
@@ -1676,6 +1677,32 @@ void HostRides()
 void HostCatchUp()
 {
     const float* host = (const float*)(GClient(0) + PS_ORIGIN);
+    bool hostLinked = LinkParent(0);
+    // el script movio al host de golpe (moscow: del punto de inicio al camion, ~575 unidades, despues del clic): los
+    // remotos quedaban encerrados en el punto de inicio. Lo siguen en cuanto el host pisa o queda quieto 1 s (CoD1)
+    static float prevHost[3];
+    static DWORD stillSince;
+    static bool follow[MAX_CLIENTS];
+    bool jumped = !hostLinked && Dist2(prevHost, host) > FOLLOW_DIST * FOLLOW_DIST;
+    if (jumped) g_trailCount = 0;
+    if (Dist2(prevHost, host) > 4 * 4) stillSince = GetTickCount();
+    memcpy(prevHost, host, 12);
+    bool hostGround = *(int*)(GClient(0) + PS_GROUNDENT) != 0x7ff;
+    for (int n = 1; n < MAX_CLIENTS; ++n) {
+        float* o = (float*)(GClient(n) + PS_ORIGIN);
+        bool free = g_remote[n].active && *(int*)(GClient(n) + GC_CONNECTED) == 2 && !g_downed[n] && !LinkParent(n);
+        if (jumped) follow[n] = free;
+        if (!free || hostLinked) follow[n] = false;
+        if (!follow[n] || !(hostGround || GetTickCount() - stillSince >= 1000)) continue;
+        follow[n] = false;
+        if (Dist2(o, host) <= FOLLOW_DIST * FOLLOW_DIST) continue;
+        Log("jugador %d: el host se movio de golpe, aparece en su lugar (%.0f %.0f %.0f)", n + 1, host[0], host[1],
+            host[2]);
+        memcpy(o, host, 12);
+        memset(GClient(n) + PS_VELOCITY, 0, 12);
+        memcpy(Entity(n) + GE_CURRENT_ORIGIN, host, 12);
+        g_farSince[n] = 0;
+    }
     const float* last = g_trailCount ? g_trail[(g_trailNext - 1 + TRAIL) % TRAIL] : nullptr;
     if (*(int*)(GClient(0) + PS_GROUNDENT) != 0x7ff && (!last || Dist2(last, host) > 32 * 32)) {
         memcpy(g_trail[g_trailNext], host, 12);
