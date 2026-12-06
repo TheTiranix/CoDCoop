@@ -1149,8 +1149,11 @@ void HostCreateBody(int n)
         {"character_airborne_101", "basehead2_02", "gear_US_helmet"},
         {"character_airborneslvup", "basehead3_03", "gear_US_helmet_scrim"},
     };
-    static const char* const kBodies[] = {"character_airborne", "character_british", "character_soviet", nullptr};
-    static const char* const kHeads[] = {"basehead", nullptr};
+    // UO nombra los modelos de otra forma en algunos niveles (sicily1: c_br_body_* + c_br_head_*, issue #17); sin
+    // esos no habia cuerpo y los jugadores no se veian
+    static const char* const kBodies[] = {"character_airborne", "character_british", "character_soviet", "c_br_body",
+                                          "c_rs_body", nullptr};
+    static const char* const kHeads[] = {"basehead", "c_br_head", "c_rs_head", nullptr};
     static const char* const kHelmets[] = {"gear_US_helmet", nullptr};
     int parts[3] = {LoadedModel(kParts[n][0], kBodies), LoadedModel(kParts[n][1], kHeads, "axis"), 0};
     if (!parts[0] || !parts[1]) {
@@ -2257,6 +2260,9 @@ const uint8_t kNodeOwnerPrologue[6] = {0x8B, 0x43, 0x04, 0x8B, 0x48, uint8_t(g::
 const uint32_t G_TRIGGER_RVA = g::uo ? 0x47450 : 0x43810;
 extern "C" void* g_useByTramp;
 extern "C" void Hook_UseBy();
+extern "C" void* g_turretOwnerTramp;
+extern "C" void Hook_TurretOwner();
+const uint32_t TURRET_OWNER_RVA = g::uo ? 0x368da : 0x3352a;  // getturretowner: imul eax, eax, <tamano de gentity>
 uint8_t g_triggerSaved[8];  // prologo de G_Trigger tal como quedo reubicado en esta carga del modulo
 const uint32_t TOUCH_CALL_RVA = g::uo ? 0x14330 : 0x1285c, TOUCH_PASS_RVA = g::uo ? 0x136d0 : 0x11c10;
 const uint32_t PICKUP_SELECT_CALL_RVA = g::uo ? 0x1d232 : 0x1b046, WEAPON_SELECT_RVA = g::uo ? 0xc600 : 0xb7b0;
@@ -2305,6 +2311,12 @@ void HookDamage(bool on)
             g_useByTramp = hook::Inline((uintptr_t)useBy, (void*)Hook_UseBy, 6);
             Log("useby: el remoto que activo el disparador usa lo que el script le da al host");
         }
+        uint8_t* owner2 = game + TURRET_OWNER_RVA;
+        const uint8_t kImul[6] = {0x69, 0xC0, uint8_t(g::uo ? 0xD0 : 0xC8), 0x02, 0x00, 0x00};
+        if (!memcmp(owner2, kImul, 6)) {
+            g_turretOwnerTramp = hook::Inline((uintptr_t)owner2, (void*)Hook_TurretOwner, 6);
+            Log("getturretowner: una torreta de un remoto cuenta como del host para los scripts");
+        }
         uint8_t* call = game + TOUCH_CALL_RVA;
         if (call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == game + TOUCH_PASS_RVA) {
             g_touchPassFn = game + TOUCH_PASS_RVA;
@@ -2338,6 +2350,9 @@ void HookDamage(bool on)
         if (game[G_TRIGGER_RVA] == 0xE9 && g_triggerSaved[0]) hook::Write((uintptr_t)(game + G_TRIGGER_RVA), g_triggerSaved, 8);
         uint8_t* useBy = game + (g::uo ? 0x3591c : 0x325ec);
         if (useBy[0] == 0xE9) hook::Write((uintptr_t)useBy, "\x0F\xB7\x4E\x06\x6A\x00", 6);
+        uint8_t* owner2 = game + TURRET_OWNER_RVA;
+        const uint8_t kImul[6] = {0x69, 0xC0, uint8_t(g::uo ? 0xD0 : 0xC8), 0x02, 0x00, 0x00};
+        if (owner2[0] == 0xE9) hook::Write((uintptr_t)owner2, kImul, 6);
         uint8_t* call = game + TOUCH_CALL_RVA;
         if (call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == (uint8_t*)Hook_TouchPass)
             hook::PatchRel32((uintptr_t)call, game + TOUCH_PASS_RVA);
@@ -2686,6 +2701,32 @@ _Hook_UseBy:
 .att_syntax
 )");
 extern "C" void Hook_UseBy();
+
+// turret getturretowner(): con la torreta en manos de un remoto (ver UseByUser) el script recibe al host. bomber
+// pregunta si "el jugador" sigue en la torreta de arriba y si no, a los pocos avisos, falla la mision (issue #16).
+// Gancho en "imul eax, eax, <tamano de gentity>" con eax = numero del dueño.
+extern "C" int __cdecl TurretOwnerFor(int owner)
+{
+    if (owner < 1 || owner >= g::MAX_CLIENTS || !RemotePlayer(g::Entity(owner))) return owner;
+    return 0;
+}
+extern "C" void* g_turretOwnerTramp;
+void* g_turretOwnerTramp;
+asm(R"(
+.intel_syntax noprefix
+.globl _Hook_TurretOwner
+_Hook_TurretOwner:
+    push ecx
+    push edx
+    push eax
+    call _TurretOwnerFor
+    add esp, 4
+    pop edx
+    pop ecx
+    jmp dword ptr [_g_turretOwnerTramp]
+.att_syntax
+)");
+extern "C" void Hook_TurretOwner();
 
 // Paso de disparadores del remoto (ver Hook_TouchPass): el del juego no corre para el, solo "Usar" en un trigger_use
 // en el que este parado, como el host (al apretar, no mientras lo mantiene). usercmd del cliente +0x34 botones, 0x40 usar.
