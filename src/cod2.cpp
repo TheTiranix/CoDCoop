@@ -1263,6 +1263,27 @@ extern "C" int __cdecl RemoteSkipItem(uint8_t* ent)
     lastLogged = e;
     return 1;
 }
+// Agarrar manteniendo F (0x5341a0: EBX = objeto, arg = jugador) no pasa por el paso de toques: un remoto podia cambiar
+// su arma por el Mosin del tutorial igual. Las armas del mapa quedan para el host tambien asi.
+extern "C" int __cdecl RemoteSkipUse(uint8_t* item, uint8_t* player)
+{
+    int n = (int)(player - Entity(0)) / GENTITY_SIZE;
+    return g_role == HOST && n >= 1 && n < MAX_CLIENTS && g_remote[n].active && item[0] == 2 && RemoteSkipItem(item);
+}
+// G_FreeEntity (0x4d7ba4) limpia lo que apuntaba a la entidad borrada solo en el cliente del jugador 1: el objeto que se
+// agarra manteniendo F (+0x86a4), el que se mira (+0x580) y +0x8678. A un remoto le quedaba el numero de un arma ya
+// borrada (el host agarro el Mosin que el remoto tenia con F) y 0x534350 escribia en el cliente nulo del arma: el host
+// se cerraba en 0x5343a5. Se limpia en todos los jugadores.
+extern "C" void __cdecl FreeEntityRefs(uint8_t* ent, int num, uint8_t* none, int noEnt)
+{
+    for (int n = 0; n < MAX_CLIENTS; ++n) {
+        uint8_t* cl = *(uint8_t**)(Entity(n) + GE_CLIENT);
+        if (!Entity(n)[0xa4] || !cl) continue;  // r.inUse
+        if (*(uint8_t**)(cl + 0x8678) == ent) *(uint8_t**)(cl + 0x8678) = none;
+        if (*(int*)(cl + 0x86a4) == num) *(int*)(cl + 0x86a4) = noEnt;
+        if (*(int*)(cl + 0x580) == num) *(int*)(cl + 0x580) = noEnt;
+    }
+}
 void HostRemoteTouch()
 {
     static DWORD marked;
@@ -2773,6 +2794,34 @@ _Cod2_TouchItemFilter:
     ret
 2:  push 0x4e75c3
     ret
+.globl _Cod2_UsePickupFilter
+_Cod2_UsePickupFilter:
+    pushad
+    push dword ptr [esp + 36]
+    push ebx
+    call _RemoteSkipUse
+    add esp, 8
+    mov [esp + 28], eax
+    popad
+    test eax, eax
+    jnz 1f
+    push ecx
+    movzx eax, byte ptr [ebx + 0x116]
+    push 0x5341a8
+    ret
+1:  ret
+.globl _Cod2_FreeEntityRefs
+_Cod2_FreeEntityRefs:
+    pushad
+    push ebp
+    push ebx
+    push edi
+    push ecx
+    call _FreeEntityRefs
+    add esp, 16
+    popad
+    push 0x4d7bdb
+    ret
 .globl _Cod2_GameCommandStub
 _Cod2_GameCommandStub:
     pushad
@@ -2802,6 +2851,8 @@ _Cod2_FreeDObjStub:
 extern "C" void Cod2_FreeDObjStub();
 extern "C" void Cod2_GameCommandStub();
 extern "C" void Cod2_TouchItemFilter();
+extern "C" void Cod2_UsePickupFilter();
+extern "C" void Cod2_FreeEntityRefs();
 extern "C" void Cod2_FastRestartStub();
 extern "C" void Cod2_ComFrameStub();
 extern "C" void Cod2_LocalThinkStub();
@@ -2968,6 +3019,16 @@ void Install()
         uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
         *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_TouchItemFilter - (0x4e74f0 + 5));
         hook::Write(0x4e74f0, jmp, 5);
+    }
+    if (Expect(0x5341a0, "\x51\x0f\xb6\x83\x16\x01\x00\x00", 8)) {  // agarrar con F: armas del mapa solo el host
+        uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
+        *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_UsePickupFilter - (0x5341a0 + 5));
+        hook::Write(0x5341a0, jmp, 5);
+    }
+    if (Expect(0x4d7ba4, "\x38\x1d\xa4\x5f\xb1\x01", 6)) {  // G_FreeEntity: limpiar referencias en todos los jugadores
+        uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
+        *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_FreeEntityRefs - (0x4d7ba4 + 5));
+        hook::Write(0x4d7ba4, jmp, 5);
     }
     if (Expect(0x447740, "\x83\xf9\xff\x75\x11", 5)) {  // SV_GameSendServerCommand -> Cod2_GameCommand
         uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
