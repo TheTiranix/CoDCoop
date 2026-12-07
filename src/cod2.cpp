@@ -1217,15 +1217,17 @@ void HostRemoteHealth()
 extern "C" {
 volatile uint8_t g_touchItemsOnly, g_skipItem;
 }
-// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados): un remoto no las
-// agarra, quedan para el host. El tutorial de moscow espera a que level.player tenga el Mosin de la mesa (hay uno
-// solo) y si se lo llevaba un remoto el nivel quedaba trabado (issue #13). Granadas y municion si.
+// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados): la ultima de cada una
+// no la agarra un remoto, queda para el host. El tutorial de moscow espera a que level.player tenga el Mosin de la
+// mesa (hay uno solo) y si se lo llevaba un remoto el nivel quedaba trabado (issue #13). Granadas y municion si.
 uint16_t g_mapItem[MAX_ENTS];  // objeto (ent+0x158) + 1 de cada arma que estaba al empezar el nivel
+uint8_t g_mapItemLogged[MAX_ENTS];
 void MarkMapItems()
 {
     for (int e = 0; e < MAX_ENTS; ++e) {
         uint8_t* ent = Entity(e);
         g_mapItem[e] = e >= MAX_CLIENTS && ent[0] == 2 ? *(uint16_t*)(ent + 0x158) + 1 : 0;
+        g_mapItemLogged[e] = 0;
     }
 }
 // "Reiniciar nivel" es fast_restart (0x446f20): vuelve a empezar sin recargar el mapa y la tabla de sonidos del host
@@ -1258,9 +1260,15 @@ extern "C" int __cdecl RemoteSkipItem(uint8_t* ent)
     snprintf(low, sizeof low, "%s", name);
     _strlwr(low);
     if (strstr(low, "grenade") || strstr(low, "potato") || strstr(low, "granat") || strstr(low, "smoke")) return 0;
-    static int lastLogged = -1;
-    if (lastLogged != e) Log("arma del mapa %d (%s): la agarra solo el host", e, name);
-    lastLogged = e;
+    // si el host ya la tiene (bits de armas en ps+0x518) o queda otra igual en el piso, el remoto se la lleva: solo la
+    // ultima de cada una queda para el host (con todas bloqueadas el remoto no podia agarrar las PPSh de moscow)
+    if (GClient(0)[0x518 + (w >> 3)] & (1 << (w & 7))) return 0;
+    for (int o = MAX_CLIENTS; o < MAX_ENTS; ++o) {
+        uint8_t* other = Entity(o);
+        if (o != e && other[0] == 2 && other[0xa4] && *(uint16_t*)(other + 0x158) == idx) return 0;
+    }
+    if (!g_mapItemLogged[e]) Log("arma del mapa %d (%s): es la ultima, la agarra solo el host", e, name);
+    g_mapItemLogged[e] = 1;
     return 1;
 }
 // Agarrar manteniendo F (0x5341a0: EBX = objeto, arg = jugador) no pasa por el paso de toques: un remoto podia cambiar
