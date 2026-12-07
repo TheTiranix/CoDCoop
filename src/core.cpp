@@ -2262,6 +2262,42 @@ extern "C" void* g_useByTramp;
 extern "C" void Hook_UseBy();
 extern "C" void* g_turretOwnerTramp;
 extern "C" void Hook_TurretOwner();
+// Fin de frame de cada jugador (uo_gamex86 0x20014530): si sigue marcado en una torreta cuyo dueno ya no es un jugador,
+// el juego baja "al dueno" (0x20023290) y usa su cliente. En el SP el dueno es siempre ese jugador; en coop la torreta
+// de arriba de bomber quedo sin dueno (2047) con el remoto todavia marcado y el host se cerraba con el cliente nulo
+// (issue #16). Se pone como dueno al jugador antes, para que lo baje a el.
+constexpr uint32_t TURRET_DROP_RVA = 0x1458f;  // UO: push edi; call 0x20023290; add esp, 4 (edi torreta, esi jugador)
+const uint8_t kTurretDrop[9] = {0x57, 0xE8, 0xFB, 0xEC, 0x00, 0x00, 0x83, 0xC4, 0x04};
+extern "C" void __cdecl TurretDropFix(uint8_t* player, uint8_t* turret)
+{
+    int owner = *(int*)(turret + 0xfc);
+    if (owner >= 0 && owner < g::sv_numEntities && *(void**)(g::Entity(owner) + g::GE_CLIENT)) return;
+    int n = (int)(player - g::sv_gentities) / g::sv_gentitySize;
+    Log("torreta %d sin dueno (%d) con el jugador %d arriba: se baja el", (int)(turret - g::sv_gentities) / g::sv_gentitySize,
+        owner, n);
+    *(int*)(turret + 0xfc) = n;
+}
+extern "C" void* g_turretDropFn;
+extern "C" void* g_turretDropRet;
+void* g_turretDropFn;
+void* g_turretDropRet;
+asm(R"(
+.intel_syntax noprefix
+.globl _Hook_TurretDrop
+_Hook_TurretDrop:
+    pushad
+    push edi
+    push esi
+    call _TurretDropFix
+    add esp, 8
+    popad
+    push edi
+    call dword ptr [_g_turretDropFn]
+    add esp, 4
+    jmp dword ptr [_g_turretDropRet]
+.att_syntax
+)");
+extern "C" void Hook_TurretDrop();
 const uint32_t TURRET_OWNER_RVA = g::uo ? 0x368da : 0x3352a;  // getturretowner: imul eax, eax, <tamano de gentity>
 uint8_t g_triggerSaved[8];  // prologo de G_Trigger tal como quedo reubicado en esta carga del modulo
 const uint32_t TOUCH_CALL_RVA = g::uo ? 0x14330 : 0x1285c, TOUCH_PASS_RVA = g::uo ? 0x136d0 : 0x11c10;
@@ -2317,6 +2353,15 @@ void HookDamage(bool on)
             g_turretOwnerTramp = hook::Inline((uintptr_t)owner2, (void*)Hook_TurretOwner, 6);
             Log("getturretowner: una torreta de un remoto cuenta como del host para los scripts");
         }
+        uint8_t* drop = game + TURRET_DROP_RVA;
+        if (g::uo && !memcmp(drop, kTurretDrop, 9)) {
+            g_turretDropFn = game + 0x23290;
+            g_turretDropRet = drop + 9;
+            uint8_t jmp[9] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};
+            *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Hook_TurretDrop - ((uintptr_t)drop + 5));
+            hook::Write((uintptr_t)drop, jmp, 9);
+            Log("torretas: un jugador en una torreta sin dueno se baja el (no el dueno nulo)");
+        }
         uint8_t* call = game + TOUCH_CALL_RVA;
         if (call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == game + TOUCH_PASS_RVA) {
             g_touchPassFn = game + TOUCH_PASS_RVA;
@@ -2353,6 +2398,7 @@ void HookDamage(bool on)
         uint8_t* owner2 = game + TURRET_OWNER_RVA;
         const uint8_t kImul[6] = {0x69, 0xC0, uint8_t(g::uo ? 0xD0 : 0xC8), 0x02, 0x00, 0x00};
         if (owner2[0] == 0xE9) hook::Write((uintptr_t)owner2, kImul, 6);
+        if (g::uo && game[TURRET_DROP_RVA] == 0xE9) hook::Write((uintptr_t)(game + TURRET_DROP_RVA), kTurretDrop, 9);
         uint8_t* call = game + TOUCH_CALL_RVA;
         if (call[0] == 0xE8 && call + 5 + *(int32_t*)(call + 1) == (uint8_t*)Hook_TouchPass)
             hook::PatchRel32((uintptr_t)call, game + TOUCH_PASS_RVA);
@@ -2741,6 +2787,11 @@ extern "C" int __cdecl RemoteTouchPass(uint8_t* ent)
     bool press = (b & 0x40) && !(lastButtons[n] & 0x40);
     lastButtons[n] = b;
     if (!press) return 1;
+    // En una torreta, Usar es para la torreta (bajarse), no para los disparadores: en el SP el script de bomber volveria
+    // a subir al jugador. Al remoto se le activaba el disparador de la torreta de arriba con el mismo Usar con que se
+    // bajaba: la torreta quedaba sin dueno con el remoto marcado arriba y el host se cerraba (uo_gamex86 0x20023290 con
+    // el cliente nulo, issue #16). UO: gclient +0x74 & 0x6000 = en una torreta (como lo mira 0x20019993).
+    if (g::uo && (*(uint32_t*)(g::PlayerState(n) + 0x74) & 0x6000)) return 1;
     const float* o = (const float*)(g::PlayerState(n) + 0x14);
     for (int e = g::MAX_CLIENTS; e < g::sv_numEntities; ++e) {
         uint8_t* t = g::Entity(e);
