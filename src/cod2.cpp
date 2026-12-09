@@ -363,7 +363,7 @@ constexpr int DOBJ_SIZE = 100, INFO_SIZE = 0x28, INFO_STATE = 0xc, INFO_STATE_SI
 constexpr uintptr_t CL_DOBJ_CREATE = 0x42f630;     // cdecl (modelos {XModel*, tag, sin colision}[], cantidad, arbol), EAX = entidad
 constexpr uintptr_t CL_DOBJ_FREE = 0x42f760;       // ECX = entidad
 constexpr uintptr_t XANIM_ALLOC_INFO = 0x478830;   // ESI = arbol, cdecl (nodo) -> info
-enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E' };
+enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M' };
 
 uint8_t* ClientDObj(int e)
 {
@@ -380,6 +380,14 @@ int ModelIndex(void* model)
 
 uint32_t g_dobjSig[MAX_CLIENTS][MAX_ENTS];
 DWORD g_dobjSent[MAX_CLIENTS][MAX_ENTS];
+
+// Los DObj van con el numero de modelo del host. El que se une carga el mismo mapa, pero su tabla de modelos puede
+// quedar en otro orden (otra version de los archivos del juego, algun mod): con los numeros corridos armaba soldados
+// con modelos ajenos y el juego cortaba con "dobj for xmodel ... has more than 127 bones" (issue #19). El host manda
+// los nombres de su tabla (M_MODELS) y el que se une usa el modelo suyo con ese nombre.
+void* g_hostModel[256];      // joiner: el modelo de aca para cada numero del host (nullptr: no lo tiene)
+bool g_hostModelSeen[256];   // joiner: ese numero ya llego en M_MODELS
+DWORD g_modelsSent[MAX_CLIENTS];
 
 uint32_t DObjSig(const uint8_t* d)
 {
@@ -618,7 +626,13 @@ void JoinerApplyDObjs(const uint8_t* p, int len)
             xanim = nullptr;
         }
         struct { void* model; const char* tag; int noCollide; } models[MAX_MODELS_PER];
-        for (int k = 0; k < nm; ++k) models[k] = {((void**)G_MODELS)[idx[k]], nullptr, (noCollide >> k) & 1};
+        bool seen = true, have = true;
+        for (int k = 0; k < nm; ++k) {
+            models[k] = {g_hostModel[idx[k]], nullptr, (noCollide >> k) & 1};
+            seen = seen && g_hostModelSeen[idx[k]];
+            have = have && models[k].model;
+        }
+        if (!seen || !have) continue;  // la tabla del host no llego (el DObj vuelve en 2 s) o el modelo no esta aca
         uint8_t* d = ClientDObj(e);
         bool same = d && d[0x18] == nm && (*(uint8_t**)d ? **(uint8_t***)d : nullptr) == xanim;
         for (int k = 0; same && k < nm; ++k) same = *(void**)(d + 0x1c + k * 4) == models[k].model;
@@ -741,6 +755,42 @@ void* LevelModel(const char* name)  // modelo del nivel por nombre (sin "xmodel/
         if (m && !_stricmp(ModelName(m), name)) return m;
     }
     return nullptr;
+}
+
+// host: su tabla de modelos (numero y nombre, ver g_hostModel) al jugador n al entrar y cada 2 s por si se pierde
+void HostSendModels(int n)
+{
+    DWORD now = GetTickCount();
+    if (g_modelsSent[n] && now - g_modelsSent[n] < 2000) return;
+    g_modelsSent[n] = now;
+    static Packet p(M_MODELS);
+    p = Packet(M_MODELS);
+    for (int i = 1; i < 256; ++i) {
+        void* m = ((void**)G_MODELS)[i];
+        if (!m) continue;
+        const char* name = ModelName(m);
+        int l = (int)strnlen(name, 63);
+        if (p.len + 2 + l > MOD_PACKET) p.Send(g_remote[n].addr), p = Packet(M_MODELS);
+        p.Put<uint8_t>((uint8_t)i);
+        p.Put(name, l);
+        p.Put<uint8_t>(0);
+    }
+    if (p.len > 5) p.Send(g_remote[n].addr);
+}
+
+void JoinerApplyModels(const uint8_t* p, int len)
+{
+    const uint8_t* end = p + len;
+    while (p + 2 <= end) {
+        int i = *p++;
+        const uint8_t* z = (const uint8_t*)memchr(p, 0, end - p);
+        if (!z) return;
+        void* m = LevelModel((const char*)p);
+        if (!g_hostModelSeen[i] && !m) Log("joiner: el modelo %d del host (%s) no esta aca", i, (const char*)p);
+        g_hostModel[i] = m;
+        g_hostModelSeen[i] = true;
+        p = z + 1;
+    }
 }
 
 // En los niveles sin soldados aliados (libya, los de tanques) no hay de donde copiar un cuerpo aliado: al terminar la
@@ -1500,6 +1550,7 @@ void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
         g_squadRuns[n] = 0;
         memset(g_dobjSig[n], 0xff, sizeof g_dobjSig[n]);  // la primera vez va todo, incluso "sin DObj"
         memset(g_entKnown[n], 0, sizeof g_entKnown[n]);
+        g_modelsSent[n] = 0;  // la tabla de modelos va con el primer snapshot
         *(uint8_t**)(Client(n) + CL_GENTITY) = Entity(n);
         *(int*)(GClient(n) + PS_CLIENTNUM) = n;  // el SP lo deja en 0: el cliente remoto se tomaria por el host
         float* o = (float*)(GClient(n) + PS_ORIGIN);
@@ -1871,6 +1922,7 @@ void HostSendSnapshots()
         p.Put(m.cursize);
         p.Put(data, m.cursize);
         p.Send(g_remote[n].addr);
+        HostSendModels(n);
         HostSendEntities(n);
         HostSendDObjs(n);
         if (log) {
@@ -1971,6 +2023,8 @@ void Poll()
                     if (Entity(e)[GE_INUSE] && tree) FreeTree(tree), tree = nullptr, ++trees;
                 }
                 g_staleLevel = true;
+                memset(g_hostModel, 0, sizeof g_hostModel);  // la tabla del host llega de nuevo en cada nivel
+                memset(g_hostModelSeen, 0, sizeof g_hostModelSeen);
                 Log("joiner: el host me acepto como jugador %d (nivel local: %d DObj y %d arboles liberados)", g_slot + 1,
                     freed, trees);
                 Status("Connected to the host as player %d.", g_slot + 1);
@@ -1995,6 +2049,8 @@ void Poll()
                 ClearLobbyUi();
             } else if (type == M_SNAP && g_joined) {
                 JoinerSnapshot(body, bodyLen);
+            } else if (type == M_MODELS && g_joined) {
+                JoinerApplyModels(body, bodyLen);
             } else if (type == M_DOBJ && g_joined) {
                 JoinerApplyDObjs(body, bodyLen);
             } else if (type == M_ANIM && g_joined) {
