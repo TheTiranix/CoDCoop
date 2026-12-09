@@ -970,6 +970,24 @@ void FreeLocalAnimInfos()
     Log("joiner: infos de animacion del nivel local soltadas (%d arboles, %d -> %d en uso)", trees, before, inUse());
 }
 
+// Al unirse, los DObj del nivel local (cargado de cero) quedaban puestos hasta que llegaba el del host para cada
+// entidad, y el primer frame dibujaba entidades del host con el DObj local del mismo numero. Si no eran lo mismo (el
+// host ya avanzo en el nivel, u otra instalacion con otra lista de modelos), el modelo del DObj y el de dibujo
+// (DObj+0x38, indice de modelo que ya es el de la lista del host) no coincidian y el que se une se cerraba en
+// CoDSP.exe+106b42 (nivel de detalle que el modelo de dibujo no tiene). Se sueltan todos: el host manda los suyos
+// enseguida (la primera vez manda todo, tambien "sin DObj", y eso ya soltaba los locales).
+void FreeLocalDObjs()
+{
+    int n = 0;
+    for (int e = 0; e < g::MAX_GENTITIES; ++e)
+        if (g::serverObjMap[e] && !S->ownTree[e]) {
+            g::Com_ServerDObjFree(e);
+            ++n;
+        }
+    if (n) g::Com_SyncClientDObjs();
+    Log("joiner: %d DObj del nivel local soltados (el host manda los suyos)", n);
+}
+
 void JoinerFreeDObj(int e)
 {
     uint8_t* tree = S->ownTree[e];
@@ -2882,6 +2900,7 @@ void JoinerHijack()
     }
     FreeOldTrees();
     FreeLocalAnimInfos();
+    FreeLocalDObjs();
     SaveLocalStates();                             // antes de que M_ENTS los pise (se reponen al cerrar el mapa local)
     S->frozen = true;                              // el servidor local queda solo para colision y assets
     HookVmCall(true);
