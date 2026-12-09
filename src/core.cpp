@@ -1544,6 +1544,37 @@ DWORD g_revivedAt[g::MAX_CLIENTS];
 bool InReviveGrace(int n) { return g_revivedAt[n] && GetTickCount() - g_revivedAt[n] < REVIVE_GRACE_MS; }
 bool InJoinGrace();
 
+// Aliados de la IA en el registro (issue #12: el script del nivel queda esperando a un soldado que no llega, sin
+// error). Actor en ent+0x108, UO +0x10c; el classname del mapa (actor_ally_...) en +0x12e, UO +0x134; targetname
+// en +0x182, UO +0x18a.
+const char* EntString(uint8_t* ent, int cod1, int uo)
+{
+    uint16_t h = *(uint16_t*)(ent + (g::uo ? uo : cod1));
+    return h ? SafeStr((const char*)(g::sl_pool + h * 8 + 4)) : "";
+}
+bool AllyActor(uint8_t* ent)
+{
+    return *(void**)(ent + (g::uo ? 0x10c : 0x108)) && !strncmp(EntString(ent, 0x12e, 0x134), "actor_ally", 10);
+}
+// Un aliado por linea: numero, targetname (o classname), posicion y vida. Al abrir el menu el host suele estar por
+// recargar porque algo no avanza: queda donde estaba cada uno.
+void LogAllies(const char* why)
+{
+    if (!g::sv_gentities) return;
+    int count = 0;
+    for (int e = g::MAX_CLIENTS; e < g::sv_numEntities; ++e) {
+        uint8_t* ent = g::Entity(e);
+        int health = *(int*)(ent + g::GE_HEALTH);
+        if (!AllyActor(ent) || health <= 0) continue;
+        const char* name = EntString(ent, 0x182, 0x18a);
+        const float* o = (const float*)(ent + g::GE_ORIGIN);
+        Log("  aliado %d '%s' en (%.0f %.0f %.0f), vida %d", e, *name ? name : EntString(ent, 0x12e, 0x134), o[0], o[1], o[2],
+            health);
+        ++count;
+    }
+    Log("aliados vivos (%s): %d", why, count);
+}
+
 // daño a los jugadores en el registro, una linea por segundo por jugador como mucho: cuanto y de donde
 struct DamageLog { DWORD last; int sum, count; } g_damageLog[g::MAX_CLIENTS];
 void LogDamage(int n, uint8_t* attacker, int damage, int mod, int left)
@@ -1571,7 +1602,21 @@ void __cdecl Hook_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t* attacker, 
     int n = targPlayer ? *(uint16_t*)(targ + 6) : -1;
     if (n > 0 && n < g::MAX_CLIENTS && S->role == HOST && IsGhost(n)) return;  // jugador guardado esperando a su dueño
     if (n < 0 || n >= g::MAX_CLIENTS || !CoopActive()) {
+        bool ally = n < 0 && targ && CoopActive() && *(int*)(targ + g::GE_HEALTH) > 0 && AllyActor(targ);
+        char name[64];
+        float o[3];
+        if (ally) {  // antes del golpe: al morir el juego puede soltar la entidad
+            const char* tn = EntString(targ, 0x182, 0x18a);
+            snprintf(name, sizeof name, "%s", *tn ? tn : EntString(targ, 0x12e, 0x134));
+            memcpy(o, targ + g::GE_ORIGIN, sizeof o);
+        }
         g_origDamage(targ, inflictor, attacker, dir, point, damage, dflags, mod, hitLoc);
+        if (ally && *(int*)(targ + g::GE_HEALTH) <= 0) {
+            int a = attacker ? (int)(attacker - g::sv_gentities) / g::sv_gentitySize : -1;
+            Log("aliado muerto: %d '%s' en (%.0f %.0f %.0f), atacante %d (%s), medio %d",
+                (int)(targ - g::sv_gentities) / g::sv_gentitySize, name, o[0], o[1], o[2], a,
+                attacker ? EntString(attacker, 0x12e, 0x134) : "", mod);
+        }
         return;
     }
     if (S->downed[n] || InReviveGrace(n) || InJoinGrace()) return;  // caido, recien levantado o alguien recien entro
@@ -1607,13 +1652,14 @@ void __cdecl Hook_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t* attacker, 
 void Cmd_CoopKill()
 {
     int n = atoi(g::Argv(1)), damage = g::cmd_argc > 2 ? atoi(g::Argv(2)) : 100000;
-    if (n < 0 || n >= g::MAX_CLIENTS || !PlayerInGame(n) || !g_origDamage) return;
+    if (n < 0 || n >= g::sv_numEntities || (n < g::MAX_CLIENTS && !PlayerInGame(n)) || !g_origDamage) return;
     uint8_t** currentVM = &g::currentVM;
     uint8_t* prevVM = *currentVM;
     int prevIn = g::inGameCall;
     *currentVM = g::gvm;
     g::inGameCall = 1;
-    Hook_GDamage(g::Entity(n), nullptr, nullptr, nullptr, nullptr, damage, 0, 0, 0);
+    uint8_t* world = n < g::MAX_CLIENTS ? nullptr : g::Entity(g::MAX_GENTITIES - 2);  // entidad: el mundo la ataca
+    Hook_GDamage(g::Entity(n), world, world, nullptr, nullptr, damage, 0, 0, 0);
     *currentVM = prevVM;
     g::inGameCall = prevIn;
     Log("coopkill %d %d -> vida %d", n, damage, *(int*)(g::Entity(n) + g::GE_HEALTH));
@@ -2540,6 +2586,7 @@ void HostNoPause()
     if (on && *(int*)(g::cl_paused + 0x20)) {
         g::Cvar_Set("cl_paused", "0");
         Log("host: menu abierto con remotos conectados, el juego sigue");
+        LogAllies("menu del host");
     }
 }
 
@@ -3635,6 +3682,7 @@ const CmdDef kCmds[] = {
     {"coopdobj", Cmd_CoopDObj}, {"coopgod", Cmd_CoopGod},   {"cooplook", Cmd_CoopLook}, {"coopstate", Cmd_CoopState},
     {"coopbodydraw", Cmd_CoopBodyDraw}, {"coopanims", Cmd_CoopAnims}, {"coopcmd", Cmd_CoopCmd}, {"coopent", Cmd_CoopEnt},
     {"coophealth", Cmd_CoopHealth}, {"coopkill", Cmd_CoopKill}, {"cooplists", Cmd_CoopLists},
+    {"coopallies", [] { LogAllies("coopallies"); }},
     {"cooprejoin", Cmd_CoopRejoin}, {"coopendlevel", Cmd_CoopEndLevel}, {"coopweapons", Cmd_CoopWeapons}, {"coopuiclick", Cmd_CoopUiClick}, {"coopnet", Cmd_CoopNet},
     {"coopjoinfriend", Cmd_CoopJoinFriend}, {"coopgive", Cmd_CoopGive}, {"coopleave", Cmd_CoopLeave},
     {"coopuses", Cmd_CoopUses}, {"coopload", Cmd_CoopLoad}, {"coopfind", Cmd_CoopFind}, {"coopuse", Cmd_CoopUse}, {"cooppickup", Cmd_CoopPickup},
