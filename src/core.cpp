@@ -2706,7 +2706,17 @@ void HostCheckRemotes()
             SendTo(S->remote[n].addr, w.buf, w.len);
         }
         if (!g_lastSeen[n]) g_lastSeen[n] = now;  // recien entrado o nucleo recargado
-        if (now - g_lastSeen[n] > REMOTE_TIMEOUT) HostDropRemote(n);
+        if (now - g_lastSeen[n] > REMOTE_TIMEOUT) {
+            HostDropRemote(n);
+            continue;
+        }
+        // Sigue mandando pings pero no confirma comandos (quedo en un menu o en el cartel de un error): al llegar a 256
+        // sin confirmar el host cortaba todo con "Server command overflow" (brecourt). Se lo suelta antes.
+        int pending = *(int*)(g::Client(n) + g::CL_RELSEQ) - *(int*)(g::Client(n) + g::CL_RELACK);
+        if (pending > 200) {
+            Log("host: el jugador %d no confirma comandos (%d pendientes)", n, pending);
+            HostDropRemote(n);
+        }
     }
 }
 
