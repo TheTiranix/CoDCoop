@@ -2148,11 +2148,11 @@ _Hook_VmCall:
 )");
 extern "C" void Hook_VmCall();
 
-// Cargar partida (Load Game del menu = loadgame, y loadgame_continue) no pasa por SV_SpawnServer: el remoto no se
+// Cargar partida (Load Game del menu = loadgame, loadgame_continue y Reiniciar nivel = loadgame_restart) no pasa por SV_SpawnServer: el remoto no se
 // enteraba y se quedaba donde estaba. Antes de cargar se le dice que mapa cargar. Los comandos y no la funcion que
 // los dos llaman (CoD1 0x448520, UO 0x44a700): esa tambien corre cuando entra un jugador y lo mandaba a recargar.
-extern "C" void* g_loadTramp[2];
-void* g_loadTramp[2];
+extern "C" void* g_loadTramp[3];
+void* g_loadTramp[3];
 extern "C" void __cdecl HostBeforeLoad();
 asm(R"(
 .intel_syntax noprefix
@@ -2168,10 +2168,17 @@ _Hook_LoadContinue:
     call _HostBeforeLoad
     popad
     jmp dword ptr [_g_loadTramp+4]
+.globl _Hook_LoadRestart
+_Hook_LoadRestart:
+    pushad
+    call _HostBeforeLoad
+    popad
+    jmp dword ptr [_g_loadTramp+8]
 .att_syntax
 )");
 extern "C" void Hook_LoadGame();
 extern "C" void Hook_LoadContinue();
+extern "C" void Hook_LoadRestart();
 
 // Aviso al actor dueño de un punto de ruta (ver NODE_OWNER_RVA): con ebx = 0 (el dueño es un jugador) no se hace nada
 extern "C" void* g_nodeOwnerTramp;
@@ -2215,6 +2222,34 @@ _Hook_Trigger:
 .att_syntax
 )");
 extern "C" void Hook_Trigger();
+
+// multi_trigger (CoD1 RVA 0x43980 / UO 0x475c0; esi = disparador, eax = quien lo activa): despues de G_Trigger arma
+// la espera del disparador o, si es de un solo uso (trigger_once), lo borra. Con G_Trigger bloqueado para el remoto el
+// script no se enteraba pero el disparador se borraba igual: en brecourt "movein" desaparecia con el remoto adelante y
+// Moody esperaba para siempre. Para el remoto tampoco corre: el disparador queda como si no lo hubiera pisado.
+extern "C" int __cdecl RemotePlayer(uint8_t* ent);
+extern "C" void* g_multiTriggerTramp;
+void* g_multiTriggerTramp;
+asm(R"(
+.intel_syntax noprefix
+.globl _Hook_MultiTrigger
+_Hook_MultiTrigger:
+    push eax
+    push ecx
+    push edx
+    push eax
+    call _RemotePlayer
+    add esp, 4
+    test eax, eax
+    pop edx
+    pop ecx
+    pop eax
+    jnz 1f
+    jmp dword ptr [_g_multiTriggerTramp]
+1:  ret
+.att_syntax
+)");
+extern "C" void Hook_MultiTrigger();
 
 // Paso de disparadores de cada jugador en ClientThink (UO RVA 0x136d0 / CoD1 0x11c10; edi = jugador, ecx = origen):
 // avisa "touch" y llama al manejador de cada disparador que pisa. Bloquear solo G_Trigger no alcanzo: al host le
@@ -2322,6 +2357,8 @@ void HookUsercmd(bool on)
 const uint32_t NODE_OWNER_RVA = g::uo ? 0x524d0 : 0x4dd50;
 const uint8_t kNodeOwnerPrologue[6] = {0x8B, 0x43, 0x04, 0x8B, 0x48, uint8_t(g::uo ? 0x44 : 0x40)};
 const uint32_t G_TRIGGER_RVA = g::uo ? 0x47450 : 0x43810;
+const uint32_t MULTI_TRIGGER_RVA = g::uo ? 0x475c0 : 0x43980;
+const uint8_t kMultiCoD1[7] = {0x51, 0x89, 0x86, 0x04, 0x02, 0x00, 0x00}, kMultiUO[7] = {0x51, 0x89, 0x86, 0x0C, 0x02, 0x00, 0x00};
 extern "C" void* g_useByTramp;
 extern "C" void Hook_UseBy();
 extern "C" void* g_turretOwnerTramp;
@@ -2405,6 +2442,11 @@ void HookDamage(bool on)
             g_triggerTramp = hook::Inline((uintptr_t)trig, (void*)Hook_Trigger, 8);
             Log("disparadores del nivel: los activa solo el host");
         }
+        uint8_t* multi = game + MULTI_TRIGGER_RVA;
+        if (!memcmp(multi, g::uo ? kMultiUO : kMultiCoD1, 7)) {
+            g_multiTriggerTramp = hook::Inline((uintptr_t)multi, (void*)Hook_MultiTrigger, 7);
+            Log("disparadores del nivel: el remoto no los gasta");
+        }
         // useby: "movzx ecx, word [esi+6]; push 0" con esi = quien usa (ver UseByUser)
         uint8_t* useBy = game + (g::uo ? 0x3591c : 0x325ec);
         if (!memcmp(useBy, "\x0F\xB7\x4E\x06\x6A\x00", 6)) {
@@ -2457,6 +2499,7 @@ void HookDamage(bool on)
         HookLoad(game, false);
         if (game[NODE_OWNER_RVA] == 0xE9) hook::Write((uintptr_t)(game + NODE_OWNER_RVA), kNodeOwnerPrologue, 6);
         if (game[G_TRIGGER_RVA] == 0xE9 && g_triggerSaved[0]) hook::Write((uintptr_t)(game + G_TRIGGER_RVA), g_triggerSaved, 8);
+        if (game[MULTI_TRIGGER_RVA] == 0xE9) hook::Write((uintptr_t)(game + MULTI_TRIGGER_RVA), g::uo ? kMultiUO : kMultiCoD1, 7);
         uint8_t* useBy = game + (g::uo ? 0x3591c : 0x325ec);
         if (useBy[0] == 0xE9) hook::Write((uintptr_t)useBy, "\x0F\xB7\x4E\x06\x6A\x00", 6);
         uint8_t* owner2 = game + TURRET_OWNER_RVA;
@@ -2729,13 +2772,18 @@ void HookSpawnServer(bool on)
 
 const uint8_t kLoadGameCoD1[5] = {0xA1, 0x40, 0xE9, 0x52, 0x01}, kLoadGameUO[5] = {0xA1, 0xA0, 0x1C, 0x80, 0x04},
               kContinueCoD1[6] = {0x53, 0x68, 0x00, 0xED, 0x54, 0x00},
-              kContinueUO[8] = {0x53, 0x6A, 0x01, 0x68, 0x70, 0x1E, 0x54, 0x00};
+              kContinueUO[8] = {0x53, 0x6A, 0x01, 0x68, 0x70, 0x1E, 0x54, 0x00},
+              kRestartCoD1[5] = {0x68, 0x00, 0xED, 0x54, 0x00}, kRestartUO[7] = {0x6A, 0x01, 0x68, 0x70, 0x1E, 0x54, 0x00};
 void HookLoadGame(bool on)
 {
     HookExe(on, g::A(0x448790, 0x44a970), g::uo ? kLoadGameUO : kLoadGameCoD1, 5, (void*)Hook_LoadGame, g_loadTramp[0],
             "loadgame");
     HookExe(on, g::A(0x448ac0, 0x44aca0), g::uo ? kContinueUO : kContinueCoD1, g::uo ? 8 : 6, (void*)Hook_LoadContinue,
             g_loadTramp[1], "loadgame_continue");
+    // Reiniciar nivel: sin esto el remoto seguia en la partida vieja ("Server time went backwards") y no confirmaba
+    // comandos; al llegar a 256 el host se cerraba armando "Server command overflow"
+    HookExe(on, g::A(0x448a70, 0x44ac50), g::uo ? kRestartUO : kRestartCoD1, g::uo ? 7 : 5, (void*)Hook_LoadRestart,
+            g_loadTramp[2], "loadgame_restart");
 }
 }  // namespace
 
