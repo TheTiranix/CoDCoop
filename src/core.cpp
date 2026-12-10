@@ -1908,6 +1908,17 @@ uint8_t* g_linkFailed[g::MAX_CLIENTS];
 uint8_t* g_weaponTried[g::MAX_CLIENTS];
 uint8_t* g_riding[g::MAX_CLIENTS];  // el vehiculo al que HostVehicles engancho a cada remoto
 
+// Arma fija que se usa como vehiculo: antiaerea de pegasusday (turret_flak88...), flakvierling de airfield
+// (artillery_flakvierling). El modelo de la entidad es su indice en ent+0x12d (UO +0x131), como lo pone setmodel
+// (gamex86 0x20032cbd / uo_gamex86 0x2003600d). Los vehiculos que llevan pasajeros son "vehicle_...".
+bool FixedGun(uint8_t* ent)
+{
+    int index = ent[g::uo ? 0x131 : 0x12d];
+    const char* s = index ? g::ConfigString(CS_MODELS + index) : "";
+    if (_strnicmp(s, "xmodel/", 7)) return false;
+    return !_strnicmp(s + 7, "turret_", 7) || !_strnicmp(s + 7, "artillery_", 10);
+}
+
 void HostVehicles()
 {
     uint8_t* game = (uint8_t*)GetModuleHandleA(g::GameDll());
@@ -1916,6 +1927,8 @@ void HostVehicles()
     uint8_t* parent = hostLink ? *(uint8_t**)hostLink : nullptr;
     // una torreta no es un vehiculo: el remoto quedaba en la torreta del host y el host trabado (bomber, issue #16)
     if (parent && HasClassname(parent, "misc_turret")) parent = nullptr;
+    // tampoco a un arma fija: el remoto quedaba pegado al arma del host sin poder bajarse
+    if (parent && FixedGun(parent)) parent = nullptr;
     static uint8_t* lastParent;
     static DWORD parentSince;  // desde cuando el host va en este vehiculo
     if (parent != lastParent) lastParent = parent, parentSince = GetTickCount();
