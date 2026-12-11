@@ -363,7 +363,7 @@ constexpr int DOBJ_SIZE = 100, INFO_SIZE = 0x28, INFO_STATE = 0xc, INFO_STATE_SI
 constexpr uintptr_t CL_DOBJ_CREATE = 0x42f630;     // cdecl (modelos {XModel*, tag, sin colision}[], cantidad, arbol), EAX = entidad
 constexpr uintptr_t CL_DOBJ_FREE = 0x42f760;       // ECX = entidad
 constexpr uintptr_t XANIM_ALLOC_INFO = 0x478830;   // ESI = arbol, cdecl (nodo) -> info
-enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M' };
+enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M', M_HINTS = 'H' };
 
 uint8_t* ClientDObj(int e)
 {
@@ -371,10 +371,11 @@ uint8_t* ClientDObj(int e)
     return idx ? (uint8_t*)DOBJ_POOL + idx * DOBJ_SIZE : nullptr;
 }
 
+const char* LevelModelName(int i);
 int ModelIndex(void* model)
 {
     for (int i = 1; i < 256; ++i)
-        if (((void**)G_MODELS)[i] == model) return i;
+        if (((void**)G_MODELS)[i] == model && *LevelModelName(i)) return i;
     return -1;
 }
 
@@ -748,13 +749,66 @@ bool EntityWeapon(int e, void** model, const char** tag)
     return false;
 }
 
+// Nombre del modelo i del nivel (sin "xmodel/"), "" si el lugar esta libre. G_MODELS no se limpia al cambiar de nivel:
+// los lugares que el nivel nuevo no usa siguen apuntando a modelos del anterior, ya liberados, y leer su nombre cerraba
+// el host al mandar la tabla a un remoto en el segundo mapa (issue #24). El configstring del modelo (u16 en 0x81545a +
+// i*2, string del script) si se vacia: es lo que mira G_ModelIndex.
+constexpr uintptr_t MODEL_CONFIGSTRINGS = 0x81545a;
+const char* LevelModelName(int i)
+{
+    uint16_t s = *(const uint16_t*)(MODEL_CONFIGSTRINGS + i * 2);
+    const char* name = s ? (const char*)(*(uintptr_t*)SL_STRINGS + 4 + s * 8) : "";
+    return _strnicmp(name, "xmodel/", 7) ? "" : name + 7;
+}
+
 void* LevelModel(const char* name)  // modelo del nivel por nombre (sin "xmodel/")
 {
-    for (int i = 1; i < 256; ++i) {
-        void* m = ((void**)G_MODELS)[i];
-        if (m && !_stricmp(ModelName(m), name)) return m;
-    }
+    if (!*name) return nullptr;
+    for (int i = 1; i < 256; ++i)
+        if (!_stricmp(LevelModelName(i), name)) return ((void**)G_MODELS)[i];
     return nullptr;
+}
+
+// Textos de ayuda ("Press F to repair cable"): configstrings 0x4cd..0x4ec que setHintString (0x4f0da0) llena a
+// medida que los scripts del host los usan. El que se une los lee de su propio servidor (el cliente apunta a
+// sv.configstrings, 0x815420) y su nivel no corre esos scripts: veia el icono de usar sin el texto (issue #22). El host
+// manda los suyos con la tabla de modelos y el que se une los copia con SV_SetConfigstring (0x448b80).
+constexpr int CS_HINTS = 0x4cd, MAX_HINTS = 32;
+constexpr uintptr_t SV_SET_CONFIGSTRING = 0x448b80;
+const char* ConfigString(int index)
+{
+    uint16_t s = *(const uint16_t*)(0x815420 + index * 2);
+    return s ? (const char*)(*(uintptr_t*)SL_STRINGS + 4 + s * 8) : "";
+}
+
+void HostSendHints(int n)
+{
+    Packet p(M_HINTS);
+    for (int i = 0; i < MAX_HINTS; ++i) {
+        const char* text = ConfigString(CS_HINTS + i);
+        int l = (int)strnlen(text, 255);
+        if (!l) continue;
+        if (p.len + 2 + l > MOD_PACKET) p.Send(g_remote[n].addr), p = Packet(M_HINTS);
+        p.Put<uint8_t>((uint8_t)i);
+        p.Put(text, l);
+        p.Put<uint8_t>(0);
+    }
+    if (p.len > 5) p.Send(g_remote[n].addr);
+}
+
+void JoinerApplyHints(const uint8_t* p, int len)
+{
+    const uint8_t* end = p + len;
+    while (p + 2 <= end) {
+        int i = *p++;
+        const uint8_t* z = (const uint8_t*)memchr(p, 0, end - p);
+        if (!z || i >= MAX_HINTS) return;
+        if (strcmp(ConfigString(CS_HINTS + i), (const char*)p)) {
+            Log("joiner: texto de ayuda %d del host: %s", i, (const char*)p);
+            ((void(__cdecl*)(int, const char*))SV_SET_CONFIGSTRING)(CS_HINTS + i, (const char*)p);
+        }
+        p = z + 1;
+    }
 }
 
 // host: su tabla de modelos (numero y nombre, ver g_hostModel) al jugador n al entrar y cada 2 s por si se pierde
@@ -766,16 +820,16 @@ void HostSendModels(int n)
     static Packet p(M_MODELS);
     p = Packet(M_MODELS);
     for (int i = 1; i < 256; ++i) {
-        void* m = ((void**)G_MODELS)[i];
-        if (!m) continue;
-        const char* name = ModelName(m);
+        const char* name = LevelModelName(i);
         int l = (int)strnlen(name, 63);
+        if (!l) continue;
         if (p.len + 2 + l > MOD_PACKET) p.Send(g_remote[n].addr), p = Packet(M_MODELS);
         p.Put<uint8_t>((uint8_t)i);
         p.Put(name, l);
         p.Put<uint8_t>(0);
     }
     if (p.len > 5) p.Send(g_remote[n].addr);
+    HostSendHints(n);
 }
 
 void JoinerApplyModels(const uint8_t* p, int len)
@@ -799,7 +853,7 @@ void JoinerApplyModels(const uint8_t* p, int len)
 // misma precarga), asi que quedan con el mismo indice de modelo en los dos.
 // G_ModelIndex (0x4d59f0, EDI = "xmodel/...") corta el juego si no hay lugar: el modelo i esta libre si su configstring
 // (u16 en 0x81545a + i*2, string del script) es "".
-constexpr uintptr_t G_MODEL_INDEX = 0x4d59f0, PRECACHE_END = 0x4da52c, MODEL_CONFIGSTRINGS = 0x81545a;
+constexpr uintptr_t G_MODEL_INDEX = 0x4d59f0, PRECACHE_END = 0x4da52c;
 constexpr uintptr_t SHUTDOWN_GAME_CALL = 0x4489b1;  // SV_ShutdownGameProgs (0x4489a0) -> G_ShutdownGame (0x4d9ce0)
 const char* const* CampaignBody()
 {
@@ -881,6 +935,45 @@ int FindBodyModels(void** out, void** weapon, const char** tag)
 // nivel. Si no esta cargado queda el arma del soldado copiado.
 constexpr uintptr_t WEAPON_DEFS = 0x1c64548;
 constexpr int PS_WEAPON = 0xb0, WD_WORLD_MODEL = 0x1b4;
+
+// Tabla de armas (cantidad en 0x1cbad9c, definiciones en 0x1c64548[1..], nombre en +0). Al pasar de nivel por el final
+// de una mision el juego la conserva (el jugador sigue con sus armas) y suma al final las del nivel nuevo; al cargar el
+// mapa de cero (lo que hace el que se une, o Reiniciar nivel) la vacia. Con los numeros de arma corridos el que se une
+// veia otra arma en la mano, un arma tirada a sus pies y cortaba con "No XModel loaded for item index" (issues #22 y
+// #23). El host manda sus armas en orden con M_REJOIN y el que se une las registra en G_InitGame apenas se prepara la
+// tabla (0x531fb0, ver Cod2_InitWeapons), antes que las ametralladoras del mapa y las del nivel: G_FindItem 0x4fac00
+// con level.initializing en 1, como las registra el juego. Despues el nivel encuentra las suyas ya registradas.
+constexpr uintptr_t WEAPON_COUNT = 0x1cbad9c, LEVEL_INITIALIZING = 0x1c60528, G_FIND_ITEM = 0x4fac00, BG_ITEMLIST = 0x5a66f8;
+constexpr uintptr_t INIT_WEAPONS = 0x531fb0;
+constexpr int ITEM_SIZE = 0x2c, MAX_WEAPONS = 128;
+char g_hostWeapons[MAX_WEAPONS][64];
+int g_hostWeaponCount;
+
+void JoinerRegisterHostWeapons()
+{
+    int was = *(int*)LEVEL_INITIALIZING, ok = 0;
+    *(int*)LEVEL_INITIALIZING = 1;
+    for (int i = 0; i < g_hostWeaponCount; ++i) {
+        const char* name = g_hostWeapons[i];
+        uint8_t* item;
+        asm volatile("call *%2" : "=a"(item) : "a"(name), "r"(G_FIND_ITEM) : "ecx", "edx", "memory");
+        int index = item ? (int)(item - (uint8_t*)BG_ITEMLIST) / ITEM_SIZE : 0;
+        if (index != i + 1) {
+            Log("joiner: el arma %d del host (%s) quedo en %d aca", i + 1, name, index);
+            break;
+        }
+        ++ok;
+    }
+    *(int*)LEVEL_INITIALIZING = was;
+    Log("joiner: %d de %d armas del host registradas en su orden", ok, g_hostWeaponCount);
+}
+
+// G_InitGame -> 0x531fb0 (prepara la tabla de armas y registra las fijas y "defaultweapon"), desde 0x4d9994 o 0x4d9a22
+extern "C" void __cdecl Cod2_InitWeapons()
+{
+    ((void(__cdecl*)())INIT_WEAPONS)();
+    if (g_role == JOINER && g_hostWeaponCount) JoinerRegisterHostWeapons();
+}
 int g_bodyWeapon[MAX_CLIENTS];
 
 void* PlayerWeaponModel(int n)
@@ -1267,9 +1360,11 @@ void HostRemoteHealth()
 extern "C" {
 volatile uint8_t g_touchItemsOnly, g_skipItem;
 }
-// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados): la ultima de cada una
-// no la agarra un remoto, queda para el host. El tutorial de moscow espera a que level.player tenga el Mosin de la
-// mesa (hay uno solo) y si se lo llevaba un remoto el nivel quedaba trabado (issue #13). Granadas y municion si.
+// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados): en moscow la ultima de
+// cada una no la agarra un remoto, queda para el host. El tutorial espera a que level.player tenga el Mosin de la mesa
+// (hay uno solo) y la PPSh, y si se lo llevaba un remoto el nivel quedaba trabado (issue #13). Granadas y municion si.
+// Es el unico nivel que espera un arma del piso (los demas scripts solo la miran para un dialogo): en el resto el
+// remoto no podia agarrar, por ejemplo, el Gewehr con mira hasta que el host la levantaba (issue #25).
 uint16_t g_mapItem[MAX_ENTS];  // objeto (ent+0x158) + 1 de cada arma que estaba al empezar el nivel
 uint8_t g_mapItemLogged[MAX_ENTS];
 void MarkMapItems()
@@ -1300,7 +1395,7 @@ extern "C" int __cdecl RemoteSkipItem(uint8_t* ent)
 {
     int e = (int)(ent - Entity(0)) / GENTITY_SIZE;
     uint16_t idx = *(uint16_t*)(ent + 0x158);
-    if (e < MAX_CLIENTS || e >= MAX_ENTS || g_mapItem[e] != idx + 1) return 0;
+    if (e < MAX_CLIENTS || e >= MAX_ENTS || g_mapItem[e] != idx + 1 || _stricmp(MapName(), "moscow")) return 0;
     const uint8_t* item = (const uint8_t*)0x5a66f8 + idx * 0x2c;  // tipo +0x1c (1 = arma), arma +0x20
     int w = *(const int*)(item + 0x20);
     if (*(const int*)(item + 0x1c) != 1 || w <= 0 || w >= 128) return 0;
@@ -1516,6 +1611,16 @@ void SendRejoin(const sockaddr_in& to, bool now = false)
     Packet p(M_REJOIN);
     const char* map = MapName();
     p.Put(map, (int)strlen(map) + 1);
+    // sus armas en orden (ver JoinerRegisterHostWeapons)
+    int count = *(int*)WEAPON_COUNT;
+    for (int i = 1; i <= count && i < MAX_WEAPONS; ++i) {
+        const uint8_t* def = ((const uint8_t**)WEAPON_DEFS)[i];
+        const char* name = def ? *(const char* const*)def : nullptr;
+        int l = name ? (int)strnlen(name, 63) : 0;
+        if (!l || p.len + l + 1 > MOD_PACKET) break;
+        p.Put(name, l);
+        p.Put<uint8_t>(0);
+    }
     p.Send(to);
 }
 
@@ -2036,6 +2141,10 @@ void Poll()
                 g_joined = false;
                 g_mapLoadSince = GetTickCount();  // si pidiera entrar ya, el host lo haria aparecer quieto durante la carga
                 buf[len - 1] = 0;
+                g_hostWeaponCount = 0;  // despues del mapa: las armas del host en orden
+                for (const char* q = (const char*)body + strlen((const char*)body) + 1;
+                     q < (const char*)buf + len && *q && g_hostWeaponCount < MAX_WEAPONS; q += strlen(q) + 1)
+                    snprintf(g_hostWeapons[g_hostWeaponCount++], sizeof g_hostWeapons[0], "%s", q);
                 char cmd[96];
                 snprintf(cmd, sizeof cmd, "map %.63s\n", (const char*)body);
                 Log("joiner: el host cargo otra partida (%s), cargo el mapa y vuelvo a entrar", (const char*)body);
@@ -2051,6 +2160,8 @@ void Poll()
                 JoinerSnapshot(body, bodyLen);
             } else if (type == M_MODELS && g_joined) {
                 JoinerApplyModels(body, bodyLen);
+            } else if (type == M_HINTS && g_joined) {
+                JoinerApplyHints(body, bodyLen);
             } else if (type == M_DOBJ && g_joined) {
                 JoinerApplyDObjs(body, bodyLen);
             } else if (type == M_ANIM && g_joined) {
@@ -3051,6 +3162,9 @@ void Install()
             hook::Write(at + 1, &p, 4);
         }
     if (Expect(0x5313db, "\xe8\x20\xab\xf1\xff", 5)) CallTo(0x5313db, (void*)Cod2_ShotTraceStub, 5);  // traza de las balas
+    if (Expect(0x4d9994, "\xe8\x17\x86\x05\x00", 5) && Expect(0x4d9a22, "\xe8\x89\x85\x05\x00", 5))
+        for (uintptr_t at : {(uintptr_t)0x4d9994, (uintptr_t)0x4d9a22})
+            CallTo(at, (void*)Cod2_InitWeapons, 5);  // G_InitGame -> tabla de armas
     if (Expect(0x4eb551, "\xe8\x2a\x2d\xf7\xff", 5))
         CallTo(0x4eb551, (void*)Cod2_EndLoadScriptsStub, 5);  // GScr_LoadScripts -> Scr_EndLoadScripts
     if (Expect(SHUTDOWN_GAME_CALL, "\xe8\x2a\x13\x09\x00", 5))

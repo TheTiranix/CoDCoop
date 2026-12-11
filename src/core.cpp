@@ -1822,10 +1822,15 @@ void MoveRemote(int n, const float* spot)
     g_farTime[n] = 0;
 }
 
+// UO: gclient +0x74 & 0x6000 = en una torreta (como lo mira uo_gamex86 0x20019993)
+bool OnTurret(int n) { return g::uo && (*(uint32_t*)(g::PlayerState(n) + 0x74) & 0x6000); }
+
 void HostCatchUp(float dt)
 {
     const float* host = (const float*)(PlayerState(0) + 0x14);
-    bool hostLinked = *(uint8_t**)(g::Entity(0) + g::GE_LINK);
+    // en una torreta cuenta como enganchado: el script de bomber sube al host a la de arriba (useby) y el salto hasta
+    // ahi mandaba al remoto adentro de la torreta, metido en el modelo del host (issue #21)
+    bool hostLinked = *(uint8_t**)(g::Entity(0) + g::GE_LINK) || OnTurret(0);
     const float* last = g_trailCount ? g_trail[(g_trailNext - 1 + TRAIL) % TRAIL] : nullptr;
     // el host aparecio lejos de su rastro (cargo una partida, se bajo de un vehiculo): el rastro viejo mandaba a los
     // remotos a donde estaba antes (tras cargar partida, al inicio de la mision)
@@ -1944,6 +1949,14 @@ void HostVehicles()
         }
         uint8_t* ent = g::Entity(n);
         uint8_t* link = *(uint8_t**)(ent + g::GE_LINK);
+        // enganchado por el juego a algo que no es el vehiculo del host ni lo que se le engancho aca: su propia arma
+        // fija (el cañon del tren de kharkov2). Se lo soltaba y se lo ponia junto al host, desde donde veia el arma de
+        // lejos y el arma le seguia dibujada encima (issue #20)
+        uint8_t* own = link ? *(uint8_t**)link : nullptr;
+        if (own && own != parent && own != g_riding[n]) {
+            g_riding[n] = nullptr;
+            continue;
+        }
         // pasajero con las manos vacias (tanques: el host no tiene arma de infanteria): un arma del nivel
         int& held = *(int*)(PlayerState(n) + g::PS_WEAPON);
         // al empezar el nivel el script todavia no le dio armas al host: se espera a que tenga una, o 3 s en el
