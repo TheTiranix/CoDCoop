@@ -1862,7 +1862,9 @@ void HostCatchUp(float dt)
         bool free = S->remote[n].active && PlayerInGame(n) && !S->downed[n] && !*(uint8_t**)(g::Entity(n) + g::GE_LINK);
         if (jumped) follow[n] = free;  // solo los que ya estaban en juego (no los que retoma un checkpoint)
         if (!free || hostLinked) follow[n] = false;
-        if (follow[n] && (hostGround || jumpTime >= 1)) {
+        // siempre 1 s quieto: en el mismo frame del salto el juego todavia no marco al host en la torreta (bomber: el
+        // remoto aparecia igual metido en la torreta de arriba, issue #21)
+        if (follow[n] && jumpTime >= 1) {
             follow[n] = false;
             if (Dist2(o, host) > FOLLOW_DIST * FOLLOW_DIST) {
                 Log("jugador %d: el host se movio de golpe, aparece en su lugar (%.0f %.0f %.0f)", n, host[0], host[1],

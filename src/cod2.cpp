@@ -363,7 +363,7 @@ constexpr int DOBJ_SIZE = 100, INFO_SIZE = 0x28, INFO_STATE = 0xc, INFO_STATE_SI
 constexpr uintptr_t CL_DOBJ_CREATE = 0x42f630;     // cdecl (modelos {XModel*, tag, sin colision}[], cantidad, arbol), EAX = entidad
 constexpr uintptr_t CL_DOBJ_FREE = 0x42f760;       // ECX = entidad
 constexpr uintptr_t XANIM_ALLOC_INFO = 0x478830;   // ESI = arbol, cdecl (nodo) -> info
-enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M', M_HINTS = 'H' };
+enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M', M_HINTS = 'H', M_MYMODELS = 'Y', M_SOUNDS = 'U' };
 
 uint8_t* ClientDObj(int e)
 {
@@ -773,7 +773,11 @@ void* LevelModel(const char* name)  // modelo del nivel por nombre (sin "xmodel/
 // medida que los scripts del host los usan. El que se une los lee de su propio servidor (el cliente apunta a
 // sv.configstrings, 0x815420) y su nivel no corre esos scripts: veia el icono de usar sin el texto (issue #22). El host
 // manda los suyos con la tabla de modelos y el que se une los copia con SV_SetConfigstring (0x448b80).
-constexpr int CS_HINTS = 0x4cd, MAX_HINTS = 32;
+// Lo mismo los alias de sonido (configstrings 0x11d..0x21c, G_FindConfigstringIndex desde playLoopSound 0x4ef489): el
+// cliente busca por nombre el del numero que trae la entidad (0x4ac8f3) y despues de cargar un punto de control el
+// host los tiene en otro orden que el que se une. Con la MG42 en manos de la IA el que se une cortaba con "tried to
+// blend between sound aliases 'weap_mg42_loop' and 'weap_mg42_loop_plr'" y no oia la MG ni la flak (issue #28).
+constexpr int CS_HINTS = 0x4cd, MAX_HINTS = 32, CS_SOUNDS = 0x11d, MAX_SOUNDS = 256;
 constexpr uintptr_t SV_SET_CONFIGSTRING = 0x448b80;
 const char* ConfigString(int index)
 {
@@ -781,31 +785,39 @@ const char* ConfigString(int index)
     return s ? (const char*)(*(uintptr_t*)SL_STRINGS + 4 + s * 8) : "";
 }
 
-void HostSendHints(int n)
+void HostSendConfigs(int n, uint8_t type, int base, int count)
 {
-    Packet p(M_HINTS);
-    for (int i = 0; i < MAX_HINTS; ++i) {
-        const char* text = ConfigString(CS_HINTS + i);
+    Packet p(type);
+    for (int i = 0; i < count; ++i) {
+        const char* text = ConfigString(base + i);
         int l = (int)strnlen(text, 255);
         if (!l) continue;
-        if (p.len + 2 + l > MOD_PACKET) p.Send(g_remote[n].addr), p = Packet(M_HINTS);
+        if (p.len + 2 + l > MOD_PACKET) p.Send(g_remote[n].addr), p = Packet(type);
         p.Put<uint8_t>((uint8_t)i);
         p.Put(text, l);
         p.Put<uint8_t>(0);
     }
     if (p.len > 5) p.Send(g_remote[n].addr);
 }
-
-void JoinerApplyHints(const uint8_t* p, int len)
+void HostSendHints(int n)
 {
+    HostSendConfigs(n, M_HINTS, CS_HINTS, MAX_HINTS);
+    HostSendConfigs(n, M_SOUNDS, CS_SOUNDS, MAX_SOUNDS);
+}
+
+void JoinerApplyConfigs(const uint8_t* p, int len, int base, int count, const char* what)
+{
+    // sin nivel corriendo (error del juego, carga) el servidor local no tiene configstrings: SV_SetConfigstring se
+    // cerraba en 0x448be9 (issue #28)
+    if (!*LevelMap()) return;
     const uint8_t* end = p + len;
     while (p + 2 <= end) {
         int i = *p++;
         const uint8_t* z = (const uint8_t*)memchr(p, 0, end - p);
-        if (!z || i >= MAX_HINTS) return;
-        if (strcmp(ConfigString(CS_HINTS + i), (const char*)p)) {
-            Log("joiner: texto de ayuda %d del host: %s", i, (const char*)p);
-            ((void(__cdecl*)(int, const char*))SV_SET_CONFIGSTRING)(CS_HINTS + i, (const char*)p);
+        if (!z || i >= count) return;
+        if (strcmp(ConfigString(base + i), (const char*)p)) {
+            Log("joiner: %s %d del host: %s (aca: %s)", what, i, (const char*)p, ConfigString(base + i));
+            ((void(__cdecl*)(int, const char*))SV_SET_CONFIGSTRING)(base + i, (const char*)p);
         }
         p = z + 1;
     }
@@ -830,6 +842,53 @@ void HostSendModels(int n)
     }
     if (p.len > 5) p.Send(g_remote[n].addr);
     HostSendHints(n);
+}
+
+// Al reves: la tabla de modelos del que se une (numero y nombre) al host. El playerState lleva en +0xc0 el modelo de
+// las manos en primera persona (setViewModel, 0x538bb0: G_ModelIndex). El host le copia el suyo al remoto y el cliente
+// del que se une lo busca en su propia tabla: despues de pasar de nivel o de un punto de control las tablas no tienen
+// el mismo orden y el que se une veia otro modelo como manos, con el arma deformada (issue #26). El host lo traduce
+// por nombre al armar el snapshot de ese jugador (ver HostSendSnapshots).
+constexpr int PS_VIEWMODEL = 0xc0;
+char g_remoteModel[MAX_CLIENTS][256][48];  // host: tabla de modelos de cada remoto
+DWORD g_myModelsSent;                       // joiner: 0 = mandarla ya (recien aceptado)
+void JoinerSendModels()
+{
+    if (g_myModelsSent && GetTickCount() - g_myModelsSent < 5000) return;
+    g_myModelsSent = GetTickCount();
+    Packet p(M_MYMODELS);
+    for (int i = 1; i < 256; ++i) {
+        const char* name = LevelModelName(i);
+        int l = (int)strnlen(name, 47);
+        if (!l) continue;
+        if (p.len + 2 + l > MOD_PACKET) p.Send(g_host), p = Packet(M_MYMODELS);
+        p.Put<uint8_t>((uint8_t)i);
+        p.Put(name, l);
+        p.Put<uint8_t>(0);
+    }
+    if (p.len > 5) p.Send(g_host);
+}
+
+void HostRemoteModels(int n, const uint8_t* p, int len)
+{
+    const uint8_t* end = p + len;
+    while (p + 2 <= end) {
+        int i = *p++;
+        const uint8_t* z = (const uint8_t*)memchr(p, 0, end - p);
+        if (!z) return;
+        snprintf(g_remoteModel[n][i], sizeof g_remoteModel[n][i], "%s", (const char*)p);
+        p = z + 1;
+    }
+}
+
+int RemoteModelIndex(int n, int hostIndex)  // -1: el remoto no mando su tabla o no tiene ese modelo
+{
+    const char* name = hostIndex > 0 && hostIndex < 256 ? LevelModelName(hostIndex) : "";
+    if (!*name) return -1;
+    if (!_stricmp(g_remoteModel[n][hostIndex], name)) return hostIndex;
+    for (int i = 1; i < 256; ++i)
+        if (!_stricmp(g_remoteModel[n][i], name)) return i;
+    return -1;
 }
 
 void JoinerApplyModels(const uint8_t* p, int len)
@@ -922,6 +981,9 @@ int FindBodyModels(void** out, void** weapon, const char** tag)
             for (int k = 0; k < d[0x18] && count < 3; ++k) {
                 void* m = *(void**)(d + 0x1c + k * 4);
                 const char* name = ModelName(m);
+                // el arma del soldado copiado no es parte del cuerpo (la de la mano va aparte, en su tag): la medica de
+                // trainyard trae "weapon_mosinnagant" de segundo modelo, sin tag, y quedaba tirado a los pies (issue #22)
+                if (!_strnicmp(name, "weapon_", 7)) continue;
                 if (k < 2 || !_strnicmp(name, "helmet", 6) || !_strnicmp(name, "gear_", 5)) out[count++] = m;
             }
             g_humanXAnim = *(uint8_t**)tree;
@@ -1360,11 +1422,20 @@ void HostRemoteHealth()
 extern "C" {
 volatile uint8_t g_touchItemsOnly, g_skipItem;
 }
-// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados): en moscow la ultima de
-// cada una no la agarra un remoto, queda para el host. El tutorial espera a que level.player tenga el Mosin de la mesa
-// (hay uno solo) y la PPSh, y si se lo llevaba un remoto el nivel quedaba trabado (issue #13). Granadas y municion si.
-// Es el unico nivel que espera un arma del piso (los demas scripts solo la miran para un dialogo): en el resto el
-// remoto no podia agarrar, por ejemplo, el Gewehr con mira hasta que el host la levantaba (issue #25).
+// Armas que el nivel puso en el mapa (las que habia al empezar, no las que tiran los soldados) y que el script del
+// nivel espera que tenga level.player (el host): la ultima de esas no la agarra un remoto, queda para el host. El
+// tutorial de moscow espera el Mosin de la mesa (hay uno solo) y la PPSh (issue #13) y downtown_sniper el Mosin con mira
+// del objetivo (issue #27): si se lo llevaba un remoto el nivel quedaba trabado. Son los unicos bucles de los scripts
+// del SP que esperan un arma del jugador; con las demas armas el remoto no podia agarrar, por ejemplo, el Gewehr con
+// mira hasta que el host la levantaba (issue #25).
+bool ScriptWaitsForWeapon(const char* name)
+{
+    static const struct { const char *map, *weapon; } kWaits[] = {
+        {"moscow", "mosin_nagant"}, {"moscow", "ppsh"}, {"downtown_sniper", "mosin_nagant_sniper"}};
+    for (auto& w : kWaits)
+        if (!_stricmp(MapName(), w.map) && !_stricmp(name, w.weapon)) return true;
+    return false;
+}
 uint16_t g_mapItem[MAX_ENTS];  // objeto (ent+0x158) + 1 de cada arma que estaba al empezar el nivel
 uint8_t g_mapItemLogged[MAX_ENTS];
 void MarkMapItems()
@@ -1395,16 +1466,13 @@ extern "C" int __cdecl RemoteSkipItem(uint8_t* ent)
 {
     int e = (int)(ent - Entity(0)) / GENTITY_SIZE;
     uint16_t idx = *(uint16_t*)(ent + 0x158);
-    if (e < MAX_CLIENTS || e >= MAX_ENTS || g_mapItem[e] != idx + 1 || _stricmp(MapName(), "moscow")) return 0;
+    if (e < MAX_CLIENTS || e >= MAX_ENTS || g_mapItem[e] != idx + 1) return 0;
     const uint8_t* item = (const uint8_t*)0x5a66f8 + idx * 0x2c;  // tipo +0x1c (1 = arma), arma +0x20
     int w = *(const int*)(item + 0x20);
     if (*(const int*)(item + 0x1c) != 1 || w <= 0 || w >= 128) return 0;
     const uint8_t* def = ((const uint8_t**)0x1c64548)[w];
     const char* name = def && !IsBadReadPtr(*(const char* const*)def, 1) ? *(const char* const*)def : "";
-    char low[64];
-    snprintf(low, sizeof low, "%s", name);
-    _strlwr(low);
-    if (strstr(low, "grenade") || strstr(low, "potato") || strstr(low, "granat") || strstr(low, "smoke")) return 0;
+    if (!ScriptWaitsForWeapon(name)) return 0;
     // si el host ya la tiene (bits de armas en ps+0x518) o queda otra igual en el piso, el remoto se la lleva: solo la
     // ultima de cada una queda para el host (con todas bloqueadas el remoto no podia agarrar las PPSh de moscow)
     if (GClient(0)[0x518 + (w >> 3)] & (1 << (w & 7))) return 0;
@@ -1656,6 +1724,7 @@ void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
         memset(g_dobjSig[n], 0xff, sizeof g_dobjSig[n]);  // la primera vez va todo, incluso "sin DObj"
         memset(g_entKnown[n], 0, sizeof g_entKnown[n]);
         g_modelsSent[n] = 0;  // la tabla de modelos va con el primer snapshot
+        memset(g_remoteModel[n], 0, sizeof g_remoteModel[n]);  // la del remoto llega despues (JoinerSendModels)
         *(uint8_t**)(Client(n) + CL_GENTITY) = Entity(n);
         *(int*)(GClient(n) + PS_CLIENTNUM) = n;  // el SP lo deja en 0: el cliente remoto se tomaria por el host
         float* o = (float*)(GClient(n) + PS_ORIGIN);
@@ -2010,11 +2079,15 @@ void HostSendSnapshots()
         RemoteHealthOverlay(n);
         static uint8_t data[SNAP_MAX];
         Msg m{0, data, SNAP_MAX, 0, 0, 0};
+        int& viewModel = *(int*)(GClient(n) + PS_VIEWMODEL);
+        int hostViewModel = viewModel, remoteViewModel = RemoteModelIndex(n, viewModel);
+        if (remoteViewModel > 0) viewModel = remoteViewModel;
         uint8_t* a = cl;
         asm volatile("call *%1" : "+a"(a) : "r"(SV_BUILD_SNAPSHOT) : "ecx", "edx", "memory");
         Msg* pm = &m;
         uint8_t *d = cl, *c = data;
         asm volatile("call *%3" : "+S"(pm), "+d"(d), "+c"(c) : "r"(SV_WRITE_SNAPSHOT) : "eax", "memory");
+        viewModel = hostViewModel;
         if (m.overflowed || m.cursize >= SNAP_MAX) {
             Log("host: snapshot del jugador %d desbordado", n + 1);
             continue;
@@ -2104,6 +2177,7 @@ void Poll()
             if (type == M_JOIN && level) HostJoin(from, body, bodyLen);
             else if (type == M_JOIN) HostLobbyJoin(from, body, bodyLen);
             else if (type == M_CMD && level) HostUsercmd(from, body, bodyLen);
+            else if (type == M_MYMODELS && who && level) HostRemoteModels(who, body, bodyLen);
             else if (type == M_BYE && who && level) DropRemote(who, "se fue");
             else if (type == M_BYE) {
                 if (who) g_remote[who].active = false;
@@ -2130,6 +2204,7 @@ void Poll()
                 g_staleLevel = true;
                 memset(g_hostModel, 0, sizeof g_hostModel);  // la tabla del host llega de nuevo en cada nivel
                 memset(g_hostModelSeen, 0, sizeof g_hostModelSeen);
+                g_myModelsSent = 0;
                 Log("joiner: el host me acepto como jugador %d (nivel local: %d DObj y %d arboles liberados)", g_slot + 1,
                     freed, trees);
                 Status("Connected to the host as player %d.", g_slot + 1);
@@ -2161,7 +2236,9 @@ void Poll()
             } else if (type == M_MODELS && g_joined) {
                 JoinerApplyModels(body, bodyLen);
             } else if (type == M_HINTS && g_joined) {
-                JoinerApplyHints(body, bodyLen);
+                JoinerApplyConfigs(body, bodyLen, CS_HINTS, MAX_HINTS, "texto de ayuda");
+            } else if (type == M_SOUNDS && g_joined) {
+                JoinerApplyConfigs(body, bodyLen, CS_SOUNDS, MAX_SOUNDS, "sonido");
             } else if (type == M_DOBJ && g_joined) {
                 JoinerApplyDObjs(body, bodyLen);
             } else if (type == M_ANIM && g_joined) {
@@ -2549,6 +2626,7 @@ extern "C" int __cdecl Cod2_Snapshot()
             JoinerLost("Lost the connection to the host.");
             return 1;
         }
+        JoinerSendModels();
         if (GetTickCount() - g_joinerSent > 1000) {  // con un menu abierto el cliente no genera usercmds
             Packet(M_PING).Send(g_host);
             g_joinerSent = GetTickCount();
