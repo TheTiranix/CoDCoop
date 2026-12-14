@@ -1256,6 +1256,19 @@ extern "C" uint8_t* CgEntityState(const int* args)
     int e = args[1];
     uint8_t* st = g::Entity(e);
     int self = S->role == JOINER ? S->slot : 0;
+    // UO: torretas y armas fijas (eType 14 y 15, uo_cgamex86 0x30017700) con eFlags 0x100000 (alguien la usa, lo pone
+    // uo_gamex86 0x20041d71) se dibujan encima de todo (renderfx 0x10), como el arma propia en primera persona. En el SP
+    // solo las ve asi quien las usa; el host veia a traves de las paredes el cañon que usaba un remoto (el del tren de
+    // kharkov2, issue #20). Si no la usa el host (+0xfc: quien la usa) se la da sin esa marca.
+    if (g::uo && S->role == HOST && e >= g::MAX_CLIENTS && e < g::MAX_GENTITIES && (st[0] == 14 || st[0] == 15) &&
+        (*(uint32_t*)(st + 0x10) & 0x100000) && *(int*)(st + 0xfc) != 0) {
+        static uint8_t gun[g::MAX_GENTITIES][g::ENTSTATE_MAX];
+        static int logged = -1;
+        memcpy(gun[e], st, g::ENTSTATE_SIZE);
+        *(uint32_t*)(gun[e] + 0x10) &= ~0x100000u;
+        if (logged != e) logged = e, Log("host: el arma fija %d la usa el jugador %d, se dibuja normal", e, *(int*)(st + 0xfc));
+        return gun[e];
+    }
     if (!g_bodyDraw || S->role == NONE || e < 0 || e >= g::MAX_CLIENTS || e == self || st[0] != 1 || !g::serverObjMap[e]) return st;
     uint8_t* c = copy[e];
     memcpy(c, st, g::ENTSTATE_SIZE);
@@ -1824,6 +1837,36 @@ void MoveRemote(int n, const float* spot)
 
 // UO: gclient +0x74 & 0x6000 = en una torreta (como lo mira uo_gamex86 0x20019993)
 bool OnTurret(int n) { return g::uo && (*(uint32_t*)(g::PlayerState(n) + 0x74) & 0x6000); }
+
+// Dos jugadores marcados en la misma torreta (UO): el fin de frame de cada jugador con la marca (uo_gamex86 0x20014530)
+// corre la torreta para su dueno (torreta +0xfc) y el Usar de cualquiera de los dos baja al dueno (0x20023290, que lo
+// devuelve a donde subio). En bomber, si el host subia a la torreta de arriba con el remoto en ella, el remoto quedaba
+// marcado sin poder usar nada y cada Usar suyo bajaba y movia al host (issue #21). Al que ya no es el dueno se le saca
+// la marca como hace 0x20023290 con el dueno, y queda donde subio el dueno (+0x118 datos de la torreta, +0x6c lugar).
+void HostTurretUsers()
+{
+    if (!g::uo) return;
+    for (int n = 0; n < g::MAX_CLIENTS; ++n) {
+        if (!PlayerInGame(n) || !OnTurret(n)) continue;
+        uint8_t* ps = g::PlayerState(n);
+        int t = *(int*)(ps + 0x5a4);  // viewlocked_entNum
+        if (t < g::MAX_CLIENTS || t >= g::sv_numEntities) continue;
+        uint8_t* turret = g::Entity(t);
+        int owner = *(int*)(turret + 0xfc);
+        if (owner == n || owner < 0 || owner >= g::MAX_CLIENTS || !PlayerInGame(owner)) continue;  // sin dueno: TurretDropFix
+        *(uint32_t*)(ps + 0x74) &= ~0x6000u;
+        *(int*)(ps + 0x5a0) = 0;      // viewlocked
+        *(int*)(ps + 0x5a4) = 0x7ff;  // ENTITYNUM_NONE
+        g::Entity(n)[0x12e] = 0;      // usando la torreta
+        if (const uint8_t* info = *(uint8_t* const*)(turret + 0x118)) {
+            memcpy(ps + 0x14, info + 0x6c, 12);
+            memset(ps + 0x20, 0, 12);         // velocidad
+            *(uint32_t*)(ps + 0x74) ^= 8;     // EF_TELEPORT_BIT, como 0x20015e50
+            memcpy(g::Entity(n) + g::GE_ORIGIN, ps + 0x14, 12);
+        }
+        Log("jugador %d: la torreta %d ahora es del jugador %d, se baja de ella", n, t, owner);
+    }
+}
 
 void HostCatchUp(float dt)
 {
@@ -3448,8 +3491,10 @@ void Cmd_CoopInfo()
         const float* o = (const float*)(gameClients + n * gameClientSize + 0x14);  // ps.origin
         const int* uc = (const int*)(g::Client(n) + 0x30);  // lastUsercmd
         const int* ps = (const int*)(gameClients + n * gameClientSize);
-        Log("slot %d: state=%d ps.origin=(%.0f %.0f %.0f) pm_type=%d health=%d commandTime=%d ucmd=%d %08x %08x", n,
-            *(int*)(g::Client(n) + g::CL_STATE), o[0], o[1], o[2], ps[1], ps[0x39], ps[0], uc[0], uc[1], uc[5]);
+        Log("slot %d: state=%d ps.origin=(%.0f %.0f %.0f) pm_type=%d health=%d eFlags=%08x viewlocked=%d/%d "
+            "commandTime=%d ucmd=%d %08x %08x",
+            n, *(int*)(g::Client(n) + g::CL_STATE), o[0], o[1], o[2], ps[1], ps[0x39], ps[(g::uo ? 0x74 : 0x70) / 4],
+            ps[(g::uo ? 0x5a0 : 0x35c) / 4], ps[(g::uo ? 0x5a4 : 0x360) / 4], ps[0], uc[0], uc[1], uc[5]);
         g::Com_Printf("slot %d: state=%d origin=(%.0f %.0f %.0f)\n", n, *(int*)(g::Client(n) + g::CL_STATE), o[0], o[1], o[2]);
     }
     // que tiene distinto el ps del jugador 2 respecto del host (primeros 0x400 bytes)
@@ -3922,6 +3967,7 @@ EXPORT void __cdecl Coop_HostFrame()
     if (dt > 0) HostAnimateBodies(dt);
     HostDownedFrame(dt);
     HostVehicles();
+    HostTurretUsers();
     HostUseGive();
     if (CoopActive()) HostCatchUp(dt);
     uint8_t team = 0;  // quien esta en el mapa y donde (brujula de todos)

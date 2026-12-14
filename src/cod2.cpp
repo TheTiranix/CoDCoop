@@ -359,7 +359,9 @@ void JoinerLobby(const uint8_t* body, int len)
 // Arbol: +0 XAnim (+4 cantidad de nodos), +4 entidad+1, +8 u16 por nodo = indice en el pool de infos (0xa0a200, 0x28).
 // Info: +0xc..+0x27 hora, hora anterior, vueltas, tiempo de mezcla, peso objetivo, peso, velocidad.
 constexpr uintptr_t DOBJ_INDEX = 0x74a980, DOBJ_POOL = 0x74c200, G_MODELS = 0x1b15ad0, XANIM_INFOS = 0xa0a200;
-constexpr int DOBJ_SIZE = 100, INFO_SIZE = 0x28, INFO_STATE = 0xc, INFO_STATE_SIZE = 0x1c, MAX_ENTS = 1024, MAX_MODELS_PER = 8;
+// MAX_ENTS: las del SP (G_Spawn 0x4d7a40 llega a 0x7fe). Con 1024 el vehiculo de decoytown (entidad 1098) no le llegaba
+// al que se une, que no lo veia (issue #28)
+constexpr int DOBJ_SIZE = 100, INFO_SIZE = 0x28, INFO_STATE = 0xc, INFO_STATE_SIZE = 0x1c, MAX_ENTS = 2048, MAX_MODELS_PER = 8;
 constexpr uintptr_t CL_DOBJ_CREATE = 0x42f630;     // cdecl (modelos {XModel*, tag, sin colision}[], cantidad, arbol), EAX = entidad
 constexpr uintptr_t CL_DOBJ_FREE = 0x42f760;       // ECX = entidad
 constexpr uintptr_t XANIM_ALLOC_INFO = 0x478830;   // ESI = arbol, cdecl (nodo) -> info
@@ -1658,6 +1660,34 @@ void Cmd_Save()
     Log("coop2save %s -> %d", file, r);
 }
 
+// prueba: coop2weapons -> arma en la mano (+0xb0), ranuras (+0x528) y bits de armas (+0x518) de cada jugador
+void Cmd_Weapons()
+{
+    for (int n = 0; n < MAX_CLIENTS; ++n) {
+        if (!PlayerIn(n)) continue;
+        const uint8_t* ps = GClient(n);
+        auto name = [](int w) {
+            const uint8_t* def = w > 0 && w < MAX_WEAPONS ? ((const uint8_t**)WEAPON_DEFS)[w] : nullptr;
+            return def ? *(const char* const*)def : "-";
+        };
+        char line[512];
+        int len = snprintf(line, sizeof line, "armas %d: mano %d (%s), ranuras", n + 1, *(const int*)(ps + 0xb0),
+                           name(*(const int*)(ps + 0xb0)));
+        for (int k = 0; k < 8; ++k) len += snprintf(line + len, sizeof line - len, " %d", ps[0x528 + k]);
+        len += snprintf(line + len, sizeof line - len, ", tiene");
+        for (int w = 1; w < MAX_WEAPONS && len < 480; ++w)
+            if (ps[0x518 + (w >> 3)] & (1 << (w & 7))) len += snprintf(line + len, sizeof line - len, " %d:%s", w, name(w));
+        Log("%s", line);
+    }
+    char table[2048];
+    int len = snprintf(table, sizeof table, "tabla de armas (%d):", *(int*)WEAPON_COUNT);
+    for (int w = 1; w <= *(int*)WEAPON_COUNT && w < MAX_WEAPONS && len < 2000; ++w) {
+        const uint8_t* def = ((const uint8_t**)WEAPON_DEFS)[w];
+        len += snprintf(table + len, sizeof table - len, " %d:%s", w, def ? *(const char* const*)def : "-");
+    }
+    Log("%s", table);
+}
+
 // ---------- host ----------
 // El script del nivel arma solo al jugador 1 (level.player): el remoto entra con el mismo equipo que el host.
 // playerState: +0xac granada (offHandIndex), +0xb0 arma, +0xc0 modelo de la vista, +0xf8 municion de reserva[128],
@@ -2017,6 +2047,25 @@ void FreeSentientsOf(int n)  // los que siguen en uso apuntando a la entidad n, 
     }
 }
 
+// Lo que los scripts le ponen a level.player para la IA, en su sentient (ent+0x104; campos de 0x570f48: +8 threatbias,
+// +0xc ignoreme): en decoytown el jugador va en el camion con ignoreme y los soldados no le tiran; al remoto, al lado, lo
+// mataban en segundos (issue #28). Los remotos llevan lo mismo que el host.
+constexpr int GE_SENTIENT = 0x104, SENT_THREATBIAS = 8, SENT_IGNOREME = 0xc;
+void HostMirrorSentients()
+{
+    const uint8_t* host = *(uint8_t**)(Entity(0) + GE_SENTIENT);
+    if (!host) return;
+    static uint8_t lastIgnore[MAX_CLIENTS];
+    for (int n = 1; n < MAX_CLIENTS; ++n) {
+        uint8_t* s = g_remote[n].active && PlayerIn(n) ? *(uint8_t**)(Entity(n) + GE_SENTIENT) : nullptr;
+        if (!s || s == host) continue;
+        *(int*)(s + SENT_THREATBIAS) = *(const int*)(host + SENT_THREATBIAS);
+        s[SENT_IGNOREME] = host[SENT_IGNOREME];
+        if (lastIgnore[n] != host[SENT_IGNOREME])
+            lastIgnore[n] = host[SENT_IGNOREME], Log("jugador %d: la IA lo ignora %d, como al host", n + 1, lastIgnore[n]);
+    }
+}
+
 void FreePlayerEntity(int n)
 {
     ((void(__cdecl*)(uint8_t*))G_FREE_ENTITY)(Entity(n));
@@ -2063,6 +2112,34 @@ void HostTimeouts()
         if (g_remote[n].active && now - g_lastHeard[n] > REMOTE_TIMEOUT) DropRemote(n, "no responde");
 }
 
+// Torreta en uso: el juego le prende 0x20000 en eFlags (+0x10) al subir (0x511744) y guarda en +0xf4 quien la usa (0x7ff
+// sin nadie). El cliente dibuja encima de todo las torretas (eType 12 y 13) con esa marca (0x4ac821, renderfx 0x10), como
+// el arma propia en primera persona: el host veia a traves de las paredes la flak que usaba el remoto (issue #28). El
+// estado que copia cada cliente (el del host en 0x4a4330, el de los remotos en HostSendEntities) sale sin la marca en las
+// torretas que usa otro jugador.
+constexpr int ENT_EFLAGS = 0x10, ENT_TURRET_USER = 0xf4;
+constexpr uint32_t EF_TURRET_IN_USE = 0x20000;
+int HideOthersTurrets(int viewer, uint8_t** hidden, int max)
+{
+    int count = 0, num = *(int*)LEVEL_NUM_ENTITIES;
+    for (int e = MAX_CLIENTS; e < num && count < max; ++e) {
+        uint8_t* ent = Entity(e);
+        uint32_t& flags = *(uint32_t*)(ent + ENT_EFLAGS);
+        int user = *(int*)(ent + ENT_TURRET_USER);
+        if ((ent[0] != 12 && ent[0] != 13) || !(flags & EF_TURRET_IN_USE) || user < 0 || user >= MAX_CLIENTS || user == viewer)
+            continue;
+        flags &= ~EF_TURRET_IN_USE;
+        hidden[count++] = ent;
+    }
+    return count;
+}
+void ShowTurrets(uint8_t** hidden, int& count)
+{
+    while (count > 0) *(uint32_t*)(hidden[--count] + ENT_EFLAGS) |= EF_TURRET_IN_USE;
+}
+uint8_t* g_hostHiddenTurrets[16];  // las del snapshot local del host (las vuelve Cod2_AfterSnapshot)
+int g_hostHiddenCount;
+
 void HostSendSnapshots()
 {
     HostTimeouts();
@@ -2101,7 +2178,10 @@ void HostSendSnapshots()
         p.Put(data, m.cursize);
         p.Send(g_remote[n].addr);
         HostSendModels(n);
+        uint8_t* hidden[16];  // el que se une copia el estado de las entidades que le manda HostSendEntities
+        int hiddenCount = HideOthersTurrets(n, hidden, 16);
         HostSendEntities(n);
+        ShowTurrets(hidden, hiddenCount);
         HostSendDObjs(n);
         if (log) {
             const float* o = (const float*)(GClient(n) + 0x14);
@@ -2612,8 +2692,19 @@ extern "C" int __cdecl Cod2_Snapshot()
         HostDowned(dt > 0.2f ? 0.2f : dt);
         HostRemoteHealth();
         HostBodies();
+        HostMirrorSentients();
+        ShowTurrets(g_hostHiddenTurrets, g_hostHiddenCount);  // por si Cod2_AfterSnapshot no corrio
         PlayersAsBodies(true);  // Cod2_AfterSnapshot lo deshace despues del snapshot local
         HostSendSnapshots();
+        g_hostHiddenCount = HideOthersTurrets(0, g_hostHiddenTurrets, 16);  // para el cliente del host (0x4a4330)
+        if (g_hostHiddenCount) {
+            static uint8_t* logged;
+            if (logged != g_hostHiddenTurrets[0]) {
+                logged = g_hostHiddenTurrets[0];
+                Log("host: torreta %d en uso por el jugador %d, se dibuja normal", (int)(logged - Entity(0)) / GENTITY_SIZE,
+                    *(int*)(logged + ENT_TURRET_USER) + 1);
+            }
+        }
         return 1;
     }
     if (g_role == JOINER) {
@@ -2679,6 +2770,7 @@ void RegisterCommands()
     Cmd_AddCommand("coop2touch", Cmd_Touch);
     Cmd_AddCommand("coop2msg", Cmd_Msg);
     Cmd_AddCommand("coop2save", Cmd_Save);
+    Cmd_AddCommand("coop2weapons", Cmd_Weapons);
     Cmd_AddCommand("coop2joinsteam", Cmd_JoinSteam);
     if (!Dvar_FindVar("coop2_ip")) Cbuf_AddText("seta coop2_ip \"\"\n");
     if (!Dvar_FindVar("coop2_friendlyfire")) Cbuf_AddText("seta coop2_friendlyfire 0\n");
@@ -2818,7 +2910,7 @@ extern "C" void __cdecl Cod2_ComFrame()
 
 extern "C" void __cdecl Cod2_AfterSnapshot()
 {
-    if (g_role == HOST) PlayersAsBodies(false);
+    if (g_role == HOST) PlayersAsBodies(false), ShowTurrets(g_hostHiddenTurrets, g_hostHiddenCount);
 }
 
 // Scripts: los remotos no pasan por animscripts/init.gsc (anim.player thread addPlayerToSquad): sin .squad,
