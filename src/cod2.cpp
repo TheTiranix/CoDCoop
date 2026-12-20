@@ -807,6 +807,29 @@ void HostSendHints(int n)
     HostSendConfigs(n, M_SOUNDS, CS_SOUNDS, MAX_SOUNDS);
 }
 
+// La copia del cliente (cl.gameState, 0x6204f0, numeros de SL como sv.configstrings): es la que lee el cgame para los
+// sonidos de una entidad (0x4ac8c4) y solo cambia con los "cs" del servidor (0x401540), que al que se une no le llegan
+// (recibe los comandos del host). Seguia con los nombres de su nivel: con el camion de decoytown en marcha (motor 15 y
+// 16 en el host) mezclaba weap_mg42_cooldown con weap_mg42_cooldown_plr, los suyos 15 y 16, y cortaba (issue #28).
+// Como 0x401540: suelta el string viejo (0x463490, largo de 0x462910) y toma uno nuevo (0x462cf0).
+constexpr uintptr_t CL_CONFIGSTRINGS = 0x6204f0;
+const char* ClientConfigString(int index)
+{
+    uint16_t s = *(const uint16_t*)(CL_CONFIGSTRINGS + index * 2);
+    return s ? (const char*)(*(uintptr_t*)SL_STRINGS + 4 + s * 8) : "";
+}
+void ClientSetConfigString(int index, const char* text)
+{
+    uint16_t* slot = (uint16_t*)(CL_CONFIGSTRINGS + index * 2);
+    if (*slot) {
+        uintptr_t entry = *(uintptr_t*)SL_STRINGS + *slot * 8;
+        int len;
+        asm volatile("call *%2" : "=a"(len), "+c"(entry) : "r"((uintptr_t)0x462910) : "edx", "memory");
+        ((void(__cdecl*)(int, int))0x463490)(*slot, len + 1);
+    }
+    *slot = (uint16_t)((int(__cdecl*)(const char*, int, int, int))0x462cf0)(text, 0, (int)strlen(text) + 1, 0x12);
+}
+
 void JoinerApplyConfigs(const uint8_t* p, int len, int base, int count, const char* what)
 {
     // sin nivel corriendo (error del juego, carga) el servidor local no tiene configstrings: SV_SetConfigstring se
@@ -820,6 +843,10 @@ void JoinerApplyConfigs(const uint8_t* p, int len, int base, int count, const ch
         if (strcmp(ConfigString(base + i), (const char*)p)) {
             Log("joiner: %s %d del host: %s (aca: %s)", what, i, (const char*)p, ConfigString(base + i));
             ((void(__cdecl*)(int, const char*))SV_SET_CONFIGSTRING)(base + i, (const char*)p);
+        }
+        if (strcmp(ClientConfigString(base + i), (const char*)p)) {
+            Log("joiner: %s %d del host en el cliente: %s (estaba: %s)", what, i, (const char*)p, ClientConfigString(base + i));
+            ClientSetConfigString(base + i, (const char*)p);
         }
         p = z + 1;
     }
@@ -988,6 +1015,9 @@ int FindBodyModels(void** out, void** weapon, const char** tag)
                 if (!_strnicmp(name, "weapon_", 7)) continue;
                 if (k < 2 || !_strnicmp(name, "helmet", 6) || !_strnicmp(name, "gear_", 5)) out[count++] = m;
             }
+            // la medica de tankhunt (character_russian_diana_medic) es un solo modelo sin cabeza aparte: quedaba en 1 parte
+            // y no se armaba ningun cuerpo, no se veian (issue #22). Se sigue con otro soldado o con el de la campana.
+            if (count < 2) continue;
             g_humanXAnim = *(uint8_t**)tree;
             return count;
         }
@@ -1069,7 +1099,23 @@ void CreateBody(int n)
     void* weapon = nullptr;
     const char* tag = nullptr;
     int count = FindBodyModels(parts, &weapon, &tag);
-    if (count < 2 || !g_humanXAnim) return;
+    if (count < 2 || !g_humanXAnim) {
+        static DWORD lastLog;  // sin soldado para copiar: que hay en los primeros soldados (issue #22, tankhunt)
+        if (GetTickCount() - lastLog < 10000) return;
+        lastLog = GetTickCount();
+        char line[400];
+        int len = snprintf(line, sizeof line, "cuerpo %d: sin soldado para copiar (%d partes):", n + 1, count);
+        for (int e = MAX_CLIENTS, shown = 0; e < MAX_ENTS && shown < 6 && len < (int)sizeof line - 80; ++e) {
+            if (!Entity(e)[0xa4] || Entity(e)[0] != 9) continue;
+            uint8_t* d = ClientDObj(e);
+            uint8_t* tree = d ? *(uint8_t**)d : nullptr;
+            len += snprintf(line + len, sizeof line - len, " %d:%s/%d/%d", e, d && d[0x18] ? ModelName(*(void**)(d + 0x1c)) : "-",
+                            d ? d[0x18] : -1, tree ? *(int*)(*(uint8_t**)tree + 4) : -1);
+            ++shown;
+        }
+        Log("%s", line);
+        return;
+    }
     g_bodyWeapon[n] = *(int*)(GClient(n) + PS_WEAPON);
     if (void* mine = PlayerWeaponModel(n)) {
         weapon = mine;
@@ -1275,6 +1321,8 @@ void SetDowned(int n, bool down)
     Announce(down, text);
 }
 
+extern bool g_testHurt;
+
 // Dano entre jugadores: opcion del host (dvar coop2_friendlyfire, boton del menu Co-op). Lo crea "seta" como
 // texto: el valor en +8 es el string.
 bool FriendlyFire()
@@ -1304,13 +1352,18 @@ extern "C" void __cdecl Cod2_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t*
     int left = *(int*)(targ + GE_HEALTH) - BOOST;
     Log("dano al jugador %d: %d (medio %d, atacante %d) -> vida %d", n + 1, damage, mod,
         attacker ? (int)(attacker - (uint8_t*)G_ENTITIES) / GENTITY_SIZE : -1, left);
+    // Muerte que pide el script: dodamage sin atacante por mas que la vida. En decoytown, perimeter() le da al que sale
+    // del perimetro vida + 100 cada 0,1 s mientras tenga vida: en el SP muere y falla la mision, y como caido, al
+    // levantarlo volvia a caer sin fin (issue #28). Para el host es muerte de verdad, como en el SP.
+    bool scriptKill = n == 0 && !attacker && mod == 0 && damage > health && !g_testHurt;
     if (left > 0) {
         SetHealth(n, left);
-    } else if (AnyOtherStanding(n)) {
+    } else if (AnyOtherStanding(n) && !scriptKill) {
         SetHealth(n, 1);
         SetDowned(n, true);
     } else {
-        Log("jugador %d: cayo el ultimo en pie -> muere el host", n + 1);
+        if (scriptKill) Log("jugador 1: el script lo mata (%d de dano sin atacante) -> muere el host", damage);
+        else Log("jugador %d: cayo el ultimo en pie -> muere el host", n + 1);
         if (n != 0) {
             SetHealth(n, 1);
             SetDowned(n, true);
@@ -1552,14 +1605,18 @@ void RemoteHealthOverlay(int n)
     }
 }
 
-// prueba: coop2hurt <jugador 1-4> [dano] -> G_Damage del mundo sobre ese jugador
+// prueba: coop2hurt <jugador 1-4> [dano] -> G_Damage del mundo sobre ese jugador (cae como con un enemigo, no cuenta como
+// la muerte que pide un script, ver Cod2_GDamage)
+bool g_testHurt;
 void Cmd_Hurt()
 {
     if (*(int*)0x6c0280 < 2) return;
     const char** argv = (const char**)0x6bb680;
     int n = atoi(argv[1]) - 1, damage = *(int*)0x6c0280 > 2 ? atoi(argv[2]) : 100000;
     if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
+    g_testHurt = true;
     Cod2_GDamage(Entity(n), nullptr, nullptr, nullptr, nullptr, damage, 0, 0, 0);
+    g_testHurt = false;
     Log("coop2hurt %d %d -> vida %d", n + 1, damage, *(int*)(Entity(n) + GE_HEALTH));
 }
 
@@ -1646,6 +1703,19 @@ void Cmd_Touch()
     }
 }
 
+// prueba: coop2clientcs <numero> <texto> -> cambia un configstring en la copia del cliente (ver ClientSetConfigString)
+void Cmd_ClientCs()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 3) return;
+    int i = atoi(argv[1]);
+    if (i <= 0 || i >= 0x800) return;
+    char before[128];
+    snprintf(before, sizeof before, "%s", ClientConfigString(i));
+    ClientSetConfigString(i, argv[2]);
+    Log("coop2clientcs %d: %s -> %s", i, before, ClientConfigString(i));
+}
+
 // prueba: coop2save -> punto de control como el savegame() de los scripts (0x4f3a30): autosave/<mapa> por
 // SV_AddPendingSave (0x44a140: EDI = 1 autoguardado, EBX = archivo; descripcion, captura, 2)
 void Cmd_Save()
@@ -1722,6 +1792,38 @@ void SendRejoin(const sockaddr_in& to, bool now = false)
     p.Send(to);
 }
 
+// El que se une manda en M_JOIN, despues del mapa y su nombre, su tabla de armas en orden. Al pasar de mision el aviso
+// de cargar el mapa sale en G_InitGame, con la tabla del host a medio armar (las 4 fijas): el que se une registraba esas
+// y el resto en el orden de su nivel, mientras que el host suma primero las que trae de la mision anterior. Los numeros
+// de arma no coincidian y el remoto veia otras armas, una de mas (issue #26). Si no coincide, que cargue de nuevo, ya
+// con la tabla completa (una vez por minuto, por si un arma no se puede registrar alla).
+bool JoinerWeaponsMatch(const sockaddr_in& from, const uint8_t* body, int len)
+{
+    const char* end = (const char*)body + len;
+    const char* at = JoinName(body, len);
+    if (!*at) return true;
+    at += strlen(at) + 1;  // despues del nombre: las armas
+    int count = *(int*)WEAPON_COUNT, i = 1;
+    for (; i <= count && i < MAX_WEAPONS; ++i) {
+        const uint8_t* def = ((const uint8_t**)WEAPON_DEFS)[i];
+        const char* mine = def ? *(const char* const*)def : "";
+        const char* theirs = at < end ? at : "";  // "": alla tiene menos armas
+        if (at < end) at += strlen(at) + 1;
+        if (_stricmp(mine, theirs)) {
+            static sockaddr_in last;
+            static DWORD lastAt;
+            if (SameAddr(last, from) && GetTickCount() - lastAt < 60000) {
+                Log("host: el arma %d del jugador que entra sigue distinta (%s aca, %s alla): entra igual", i, mine, theirs);
+                return true;
+            }
+            last = from, lastAt = GetTickCount();
+            Log("host: el arma %d del jugador que entra es otra (%s aca, %s alla): que cargue de nuevo", i, mine, theirs);
+            return false;
+        }
+    }
+    return true;
+}
+
 void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
 {
     if (!g_lobby.Touch(from, JoinName(body, len), GetTickCount())) Log("lobby: lista llena, %s:%d no se muestra",
@@ -1735,6 +1837,10 @@ void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
             Log("host: %s:%d pide entrar desde \"%s\": que cargue %s", inet_ntoa(from.sin_addr), ntohs(from.sin_port),
                 theirs, MapName());
             SendRejoin(from);
+            return;
+        }
+        if (!JoinerWeaponsMatch(from, body, len)) {
+            SendRejoin(from, true);
             return;
         }
         // Primero un lugar que trajo la partida cargada (punto de control grabado con ese jugador): lo retoma tal cual,
@@ -1919,9 +2025,21 @@ bool LinkTo(int n, uint8_t* parent)
     return true;
 }
 
+// Armas fijas que el juego usa como vehiculo (la flak 88 de decoytown, "german_artillery_flak88"): el remoto no se sube
+// con el host, como en CoD1/UO (issue #28)
+bool FixedGun(uint8_t* ent)
+{
+    uint8_t* d = ClientDObj((int)(ent - (uint8_t*)G_ENTITIES) / GENTITY_SIZE);
+    const char* name = d && d[0x18] ? ModelName(*(void**)(d + 0x1c)) : "";
+    return strstr(name, "artillery") || strstr(name, "flak") || strstr(name, "turret");
+}
+
+DWORD g_rideDrop[MAX_CLIENTS];  // el host se bajo: el remoto baja a su lado cuando el host pisa (ver HostRides)
+
 void HostRides()
 {
     uint8_t* parent = LinkParent(0);
+    if (parent && FixedGun(parent)) parent = nullptr;
     for (int n = 1; n < MAX_CLIENTS; ++n) {
         if (!g_remote[n].active || *(int*)(GClient(n) + GC_CONNECTED) != 2) {
             g_rideParent[n] = nullptr;
@@ -1951,9 +2069,24 @@ void HostRides()
         } else if (!parent && mine && mine == g_rideParent[n]) {
             Unlink(n);
             g_rideParent[n] = nullptr;
+            g_rideDrop[n] = GetTickCount();
             Log("jugador %d: se suelta del vehiculo", n + 1);
         } else if (mine && mine == g_rideParent[n]) {
             ApplyRide(n);
+        }
+        // Al soltarlo quedaba donde iba, arriba del vehiculo (la caja del camion de toujane, encerrada por el clip del
+        // vehiculo), mientras el script bajaba al host al piso: el remoto no podia bajarse (issue #30). Va donde quedo el
+        // host en cuanto este pisa (los jugadores no chocan entre ellos), o a los 1,5 s.
+        if (g_rideDrop[n] && !parent && !mine &&
+            (*(int*)(GClient(0) + PS_GROUNDENT) != 0x7ff || GetTickCount() - g_rideDrop[n] > 1500)) {
+            g_rideDrop[n] = 0;
+            const float* host = (const float*)(GClient(0) + PS_ORIGIN);
+            memcpy(GClient(n) + PS_ORIGIN, host, 12);
+            memset(GClient(n) + PS_VELOCITY, 0, 12);
+            memcpy(Entity(n) + GE_CURRENT_ORIGIN, host, 12);
+            Log("jugador %d: baja del vehiculo junto al host (%.0f %.0f %.0f)", n + 1, host[0], host[1], host[2]);
+        } else if (parent || mine) {
+            g_rideDrop[n] = 0;
         }
     }
 }
@@ -1987,8 +2120,11 @@ void HostCatchUp()
         memcpy(Entity(n) + GE_CURRENT_ORIGIN, host, 12);
         g_farSince[n] = 0;
     }
+    // Solo lugares donde el host pisa el mundo (0x7fe), sin enganche: en pointe du hoc el remoto aparecio en un punto de
+    // la cuerda o del borde del acantilado y cayo debajo del mapa (issue #33)
+    bool hostOnWorld = *(int*)(GClient(0) + PS_GROUNDENT) == 0x7fe && !hostLinked;
     const float* last = g_trailCount ? g_trail[(g_trailNext - 1 + TRAIL) % TRAIL] : nullptr;
-    if (*(int*)(GClient(0) + PS_GROUNDENT) != 0x7ff && (!last || Dist2(last, host) > 32 * 32)) {
+    if (hostOnWorld && (!last || Dist2(last, host) > 32 * 32)) {
         memcpy(g_trail[g_trailNext], host, 12);
         g_trailNext = (g_trailNext + 1) % TRAIL;
         g_trailCount += g_trailCount < TRAIL;
@@ -2007,7 +2143,7 @@ void HostCatchUp()
             continue;
         }
         if (!g_farSince[n]) g_farSince[n] = now;
-        if (now - g_farSince[n] < wait) continue;
+        if (now - g_farSince[n] < wait || !hostOnWorld) continue;  // con el host en la cuerda o en el aire, se espera
         // el mas nuevo cerca del host sin quedar encima; si no hay, en el lugar del host (los jugadores se atraviesan)
         const float* spot = host;
         for (int k = 1; k <= g_trailCount; ++k) {
@@ -2200,6 +2336,15 @@ void JoinerSendJoin()
     char name[lobby::NAME];  // para la lista del lobby
     MyName(name);
     p.Put(name, (int)strlen(name) + 1);
+    int count = *(int*)WEAPON_COUNT;  // su tabla de armas, en orden (ver JoinerWeaponsMatch)
+    for (int i = 1; i <= count && i < MAX_WEAPONS; ++i) {
+        const uint8_t* def = ((const uint8_t**)WEAPON_DEFS)[i];
+        const char* w = def ? *(const char* const*)def : "";
+        int l = (int)strnlen(w, 63);
+        if (p.len + l + 1 > MOD_PACKET) break;
+        p.Put(w, l);
+        p.Put<uint8_t>(0);
+    }
     p.Send(g_host);
     g_lastJoinTry = GetTickCount();
 }
@@ -2628,6 +2773,14 @@ extern "C" void __cdecl Cod2_GameCommand(int client, const char* text)
                  : "eax", "edx", "memory");
 }
 
+// El cambio de arma del host ("sw %i" y "offhand %i", 0x4e5d80: al levantar un arma, switchToWeapon) va directo a
+// SV_SendServerCommand (0x44a3b0, ECX = cliente) sin pasar por Cod2_GameCommand: les llegaba a los remotos con el bloque
+// del host y el que tenia esa arma cambiaba a ella (issue #29). Con la misma marca que los avisos.
+extern "C" void __cdecl Cod2_SwitchCommand(uint8_t* cl, const char* text)
+{
+    Cod2_GameCommand(cl ? (cl == Client(0) ? 0 : 1) : -1, text);
+}
+
 // comandos prev+1..seq de un bloque con la marca HOST_ONLY: para los remotos quedan en "print" (o vacios si no entra),
 // para el host se les saca la marca
 void ScrubHostOnly(uint8_t* b, int prev, int seq, bool forRemotes)
@@ -2770,6 +2923,7 @@ void RegisterCommands()
     Cmd_AddCommand("coop2touch", Cmd_Touch);
     Cmd_AddCommand("coop2msg", Cmd_Msg);
     Cmd_AddCommand("coop2save", Cmd_Save);
+    Cmd_AddCommand("coop2clientcs", Cmd_ClientCs);
     Cmd_AddCommand("coop2weapons", Cmd_Weapons);
     Cmd_AddCommand("coop2joinsteam", Cmd_JoinSteam);
     if (!Dvar_FindVar("coop2_ip")) Cbuf_AddText("seta coop2_ip \"\"\n");
@@ -2853,6 +3007,27 @@ static LONG WINAPI CrashLog(EXCEPTION_POINTERS* ep)
     return g_prevCrashFilter ? g_prevCrashFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
+// Error de script: el cartel solo dice archivo y linea ("see console for details"). El detalle ("undefined is not an
+// entity"...) y la pila de llamadas van a la consola (0x45ff90 -> 0x42c000, cdecl canal, texto). Esas lineas tambien al
+// registro, para que el jugador las mande con el log (issue #33: squadmanager.gsc 389 al caer el host, sin detalle).
+using PrintMessageFn = void(__cdecl*)(int, const char*);
+PrintMessageFn g_printMessage;
+extern "C" void __cdecl Cod2_PrintMessage(int channel, const char* text)
+{
+    static int lines;  // > 0: copiando las lineas de un error de script
+    if (text && strstr(text, "script runtime error")) lines = 20;
+    if (text && lines > 0) {
+        --lines;
+        char line[400];
+        snprintf(line, sizeof line, "%s", text);
+        for (char* c = line; *c; ++c)
+            if (*c == '\n' || *c == '\r') *c = ' ';
+        Log("consola: %s", line);
+        if (!strncmp(text, "****", 4)) lines = 0;  // fin del bloque del error
+    }
+    g_printMessage(channel, text);
+}
+
 // El cartel "Error:" del juego (com_errorMessage) tambien al registro, para que el jugador lo pueda mandar
 static void LogGameError()
 {
@@ -2906,6 +3081,24 @@ extern "C" void __cdecl Cod2_ComFrame()
     }
     if (g_mapLoadSince && GetTickCount() - g_mapLoadSince > 120000) g_mapLoadSince = 0;
     if (!g_joined && !g_mapLoadSince && GetTickCount() - g_lastJoinTry > 1000) JoinerSendJoin();
+}
+
+// Fin de frame de cada jugador (0x4e7eb7): con pm_type >= 4 (muerto o espectador) y la hora de reaparecer (+0x866c)
+// pasada, el juego recarga el ultimo punto de control (0x4e8e10). En el SP solo existe el host; un remoto en ese estado
+// (en la pelicula entre misiones) hacia recargar el final de la mision anterior unos segundos despues de entrar
+// (issue #32). Solo el host.
+extern "C" void __cdecl Cod2_ReloadForClient(uint8_t* gclient)
+{
+    if (g_role != HOST || gclient == GClient(0)) {
+        ((void(__cdecl*)())0x4e8e10)();
+        return;
+    }
+    static DWORD lastLog;
+    if (GetTickCount() - lastLog > 10000) {
+        lastLog = GetTickCount();
+        Log("jugador %d: muerto o espectador, no recarga el punto de control (pm_type %d)",
+            (int)(gclient - GClient(0)) / GCLIENT_SIZE + 1, *(int*)(gclient + 4));
+    }
 }
 
 extern "C" void __cdecl Cod2_AfterSnapshot()
@@ -3012,6 +3205,14 @@ _Cod2_ReliableStub:
     mov eax, 0x40f580
     call eax
 1:  pop ebx
+    ret
+.globl _Cod2_ReloadStub
+_Cod2_ReloadStub:
+    pushad
+    push ebp
+    call _Cod2_ReloadForClient
+    add esp, 4
+    popad
     ret
 .globl _Cod2_SnapshotStub
 _Cod2_SnapshotStub:
@@ -3167,6 +3368,13 @@ _Cod2_FreeEntityRefs:
     popad
     push 0x4d7bdb
     ret
+.globl _Cod2_SwitchCommandStub
+_Cod2_SwitchCommandStub:
+    push dword ptr [esp+8]
+    push ecx
+    call _Cod2_SwitchCommand
+    add esp, 8
+    ret
 .globl _Cod2_GameCommandStub
 _Cod2_GameCommandStub:
     pushad
@@ -3195,6 +3403,7 @@ _Cod2_FreeDObjStub:
 )");
 extern "C" void Cod2_FreeDObjStub();
 extern "C" void Cod2_GameCommandStub();
+extern "C" void Cod2_SwitchCommandStub();
 extern "C" void Cod2_TouchItemFilter();
 extern "C" void Cod2_UsePickupFilter();
 extern "C" void Cod2_FreeEntityRefs();
@@ -3203,6 +3412,7 @@ extern "C" void Cod2_ComFrameStub();
 extern "C" void Cod2_LocalThinkStub();
 extern "C" void Cod2_ReliableStub();
 extern "C" void Cod2_SnapshotStub();
+extern "C" void Cod2_ReloadStub();
 extern "C" void Cod2_CgameSnapStub();
 extern "C" void Cod2_PrecacheEndStub();
 extern "C" void Cod2_ShutdownGameStub();
@@ -3321,6 +3531,9 @@ void Install()
     CallTo(SNAPSHOT_CALL, (void*)Cod2_SnapshotStub, 5);
     CallTo(CGAME_SNAP_CALL, (void*)Cod2_CgameSnapStub, 5);
     if (Expect(0x42edea, "\xe8\xb1\x02\x02\x00", 5)) CallTo(0x42edea, (void*)Cod2_ComFrameStub, 5);  // Com_Frame
+    if (Expect(0x4e5db5, "\xe8\xf6\x45\xf6\xff", 5)) CallTo(0x4e5db5, (void*)Cod2_SwitchCommandStub, 5);  // "sw %i"
+    if (Expect(0x4e5dff, "\xe8\xac\x45\xf6\xff", 5)) CallTo(0x4e5dff, (void*)Cod2_SwitchCommandStub, 5);  // "offhand %i"
+    if (Expect(0x4e7ecb, "\xe8\x40\x0f\x00\x00", 5)) CallTo(0x4e7ecb, (void*)Cod2_ReloadStub, 5);  // ver Cod2_ReloadForClient
     if (Expect(PRECACHE_END, "\x89\x35\x14\xf0\x9f\x00\x89\x35\x28\x05\xc6\x01", 12))
         CallTo(PRECACHE_END, (void*)Cod2_PrecacheEndStub, 12);  // fin de la precarga del nivel
     // ingameopen / ingameclose (scripts de menu: ESC en el menu de pausa) miran cl_paused por nombre: en coop el menu
@@ -3384,6 +3597,8 @@ void Install()
         hook::Write(0x447740, jmp, 5);
     }
     g_runFrame = (int(__cdecl*)(int, int))hook::Inline(G_RUN_FRAME, (void*)Cod2_RunFrame, 5);
+    if (Expect(0x42c000, "\x53\x56\x8b\x74\x24\x0c", 6))
+        g_printMessage = (PrintMessageFn)hook::Inline(0x42c000, (void*)Cod2_PrintMessage, 6);  // ver Cod2_PrintMessage
     if (Expect(G_DAMAGE, "\x83\xec\x20\x53\x55", 5)) g_gDamage = (GDamageFn)hook::Inline(G_DAMAGE, (void*)Cod2_GDamage, 5);
     uint8_t jmp[9] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90};  // DObj_Free -> Cod2_FreeDObjStub
     *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_FreeDObjStub - (CL_DOBJ_FREE + 5));

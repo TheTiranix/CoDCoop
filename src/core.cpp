@@ -1696,6 +1696,9 @@ extern "C" void __cdecl FilterLocalUsercmd(uint8_t* cmd)
 {
     if (S && S->role != NONE) FilterUsercmd(S->role == JOINER ? S->slot : 0, cmd);
 }
+uint8_t* g_useSkipped;  // torreta sin su funcion de usar por un frame (ver UseByUser)
+int g_useSkippedFn;
+
 namespace {
 
 // Levantar: un compañero en pie a menos de REVIVE_DIST manteniendo Usar REVIVE_SECONDS.
@@ -1846,6 +1849,10 @@ bool OnTurret(int n) { return g::uo && (*(uint32_t*)(g::PlayerState(n) + 0x74) &
 void HostTurretUsers()
 {
     if (!g::uo) return;
+    if (g_useSkipped) {  // ver UseByUser
+        if (!*(int*)(g_useSkipped + 0x1c0)) *(int*)(g_useSkipped + 0x1c0) = g_useSkippedFn;
+        g_useSkipped = nullptr;
+    }
     for (int n = 0; n < g::MAX_CLIENTS; ++n) {
         if (!PlayerInGame(n) || !OnTurret(n)) continue;
         uint8_t* ps = g::PlayerState(n);
@@ -2911,11 +2918,24 @@ extern "C" void __cdecl UseTriggerBy(uint8_t* trigger, uint8_t* player)
 
 // ent useby(level.player) despues de que un remoto uso el disparador (bomber: "use_tg_turret waittill trigger;
 // tg_turret useby(level.player)" subia al host a la torreta que eligio el remoto, issue #16): la usa el remoto
+// Torreta que otro jugador ya usa (UO): el remoto que activaba el disparador de al lado se subia igual, al host lo bajaba
+// HostTurretUsers y lo mandaba a donde se subio el remoto, y al bajarse de la dorsal quedaba en un lugar falso, trabado
+// (issue #21). El uso se saltea sacandole a la torreta su funcion de usar (+0x1c0, la que llama useby en
+// uo_gamex86 0x20035942) por este frame; HostTurretUsers se la devuelve (g_useSkipped, definida arriba).
 extern "C" uint8_t* __cdecl UseByUser(uint8_t* user, uint8_t* target)
 {
     const UseGive& u = g_useGive;
     if (!user || user != g::Entity(0) || !u.until || (int)(GetTickCount() - u.until) > 0) return user;
     if (!S->remote[u.n].active || !PlayerInGame(u.n)) return user;
+    int t = target ? (int)(target - g::sv_gentities) / g::sv_gentitySize : -1;
+    for (int m = 0; m < g::MAX_CLIENTS && target && !g_useSkipped; ++m) {
+        if (m == u.n || !PlayerInGame(m) || !OnTurret(m) || *(int*)(g::PlayerState(m) + 0x5a4) != t) continue;
+        g_useSkipped = target;
+        g_useSkippedFn = *(int*)(target + 0x1c0);
+        *(int*)(target + 0x1c0) = 0;
+        Log("useby del script sobre el host (entidad %d): la usa el jugador %d, el %d no se sube", t, m, u.n);
+        return user;
+    }
     Log("useby del script sobre el host (entidad %d): lo usa el jugador %d, que activo el disparador",
         target ? (int)(target - g::sv_gentities) / g::sv_gentitySize : -1, u.n);
     return g::Entity(u.n);
@@ -3199,6 +3219,11 @@ void JoinerControl(uint8_t type, Reader r)
         for (auto& p : g_teamPos)
             for (float& v : p) v = r.Get<float>();
         if (!r.Ok()) g_team = 0;
+        uint8_t compass = r.Get<uint8_t>();
+        if (r.Ok() && g::Cvar_FindVar("cg_hudcompassvisible") && (CvarInt("cg_hudcompassvisible") != 0) != (compass != 0)) {
+            g::Cvar_Set("cg_hudcompassvisible", compass ? "1" : "0");
+            Log("joiner: brujula %s, como el host", compass ? "visible" : "oculta");
+        }
         break;
     }
     case M_ENTS: {
@@ -4000,6 +4025,10 @@ EXPORT void __cdecl Coop_HostFrame()
         w.Put<uint8_t>(mask);
         w.Put<uint8_t>(team);
         w.Put(teamPos, sizeof teamPos);
+        // cg_hudcompassvisible del host: los scripts la cambian con setcvar, que solo llega al host. bomber la apaga (tiene
+        // su propia brujula) y el remoto veia dos (issue #21)
+        uint8_t* compass = g::Cvar_FindVar("cg_hudcompassvisible");
+        w.Put<uint8_t>(!compass || *(int*)(compass + 0x20) != 0);
         SendTo(S->remote[n].addr, w.buf, w.len);
         SendEntities(n);
         SendDObjs(n);
