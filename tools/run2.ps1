@@ -7,6 +7,7 @@
 #   .\run2.ps1 kill              cierra solo los CoD2 de D:\CoDCoop
 param([string]$What, [string]$A1 = 'moscow', [string]$A2, [string]$A3 = 'join')
 $game = 'D:\CoDCoop\game2'
+$fps = if ($env:COOP_FPS) { $env:COOP_FPS } else { 125 }
 Add-Type 'using System; using System.Runtime.InteropServices; public static class R2 { [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l); [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint c, uint t); }'
 function Games { @(Get-Process CoD2SP_s -ErrorAction SilentlyContinue | Where-Object { $_.Path -like 'D:\CoDCoop\*' } | Sort-Object StartTime) }
 # host = el primero abierto; join = el ultimo (o el 2do si hay mas de dos); join3/join4 = el 3ro/4to
@@ -14,7 +15,7 @@ function Pick($who) { $ps = Games; switch ($who) { 'host' { $ps[0] } 'join3' { $
 switch ($What) {
   'host' {
     Remove-Item "$game\__CoD2SP_s" -Force -ErrorAction SilentlyContinue
-    $a = "+set r_fullscreen 0 +set logfile 2 +set com_introplayed 1 +set com_maxfps 125 +devmap $A1 +wait 300 +coop2host"
+    $a = "+set r_fullscreen 0 +set logfile 2 +set com_introplayed 1 +set com_maxfps $fps +devmap $A1 +wait 300 +coop2host"
     (Start-Process "$game\CoD2SP_s.exe" -WorkingDirectory $game -ArgumentList $a -PassThru).Id
   }
   { $_ -in 'join', 'join3', 'join4' } {
@@ -24,12 +25,12 @@ switch ($What) {
       New-Item -ItemType Directory -Force "D:\CoDCoop\run\$prof\main" | Out-Null
       Copy-Item -Recurse 'D:\CoDCoop\run\join2\main\players' "D:\CoDCoop\run\$prof\main\"
     }
-    $a = "+set fs_homepath D:\CoDCoop\run\$prof +set r_fullscreen 0 +set logfile 2 +set com_introplayed 1 +set com_maxfps 125 +devmap $A1 +wait 300 +coop2join 127.0.0.1"
+    $a = "+set fs_homepath D:\CoDCoop\run\$prof +set r_fullscreen 0 +set logfile 2 +set com_introplayed 1 +set com_maxfps $fps +devmap $A1 +wait 300 +coop2join 127.0.0.1"
     (Start-Process "$game\CoD2SP_s.exe" -WorkingDirectory $game -ArgumentList $a -PassThru).Id
   }
   'joinmenu' {  # el que se une queda en el menu principal y pide entrar (carga solo el mapa del host)
     Remove-Item "$game\__CoD2SP_s" -Force -ErrorAction SilentlyContinue
-    $a = "+set fs_homepath D:\CoDCoop\run\join2 +set r_fullscreen 0 +set logfile 2 +set com_introplayed 1 +set com_maxfps 125 +wait 300 +coop2join 127.0.0.1"
+    $a = "+set fs_homepath D:\CoDCoop\run\join2 +set r_fullscreen 0 +set logfile 2 +set com_introplayed 1 +set com_maxfps $fps +wait 300 +coop2join 127.0.0.1"
     (Start-Process "$game\CoD2SP_s.exe" -WorkingDirectory $game -ArgumentList $a -PassThru).Id
   }
   'click' {

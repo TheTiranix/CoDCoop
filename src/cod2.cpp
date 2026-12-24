@@ -1043,6 +1043,21 @@ constexpr int ITEM_SIZE = 0x2c, MAX_WEAPONS = 128;
 char g_hostWeapons[MAX_WEAPONS][64];
 int g_hostWeaponCount;
 
+// M_REJOIN con el mapa que ya se cargo: normalmente es un aviso repetido y se ignora. Si trae otras armas que las de aca
+// (el primero salio con la tabla del host a medio armar) hay que cargar de nuevo: ignorarlo dejaba entrar al remoto con
+// los numeros de arma corridos, un thompson que era un panzerschreck automatico o el corte "No XModel loaded for item
+// index" (issue #26). Una lista mas corta pero igual hasta ahi es el aviso viejo.
+bool HostWeaponsDiffer(const uint8_t* body, int len)
+{
+    const char *q = (const char*)body, *end = q + len;
+    q += strlen(q) + 1;  // despues del mapa
+    for (int i = 1; q < end && *q; q += strlen(q) + 1, ++i) {
+        const uint8_t* def = i <= *(int*)WEAPON_COUNT && i < MAX_WEAPONS ? ((const uint8_t**)WEAPON_DEFS)[i] : nullptr;
+        if (_stricmp(def ? *(const char* const*)def : "", q)) return true;
+    }
+    return false;
+}
+
 void JoinerRegisterHostWeapons()
 {
     int was = *(int*)LEVEL_INITIALIZING, ok = 0;
@@ -1322,6 +1337,7 @@ void SetDowned(int n, bool down)
 }
 
 extern bool g_testHurt;
+extern uint8_t* g_rideParent[MAX_CLIENTS];
 
 // Dano entre jugadores: opcion del host (dvar coop2_friendlyfire, boton del menu Co-op). Lo crea "seta" como
 // texto: el valor en +8 es el string.
@@ -1343,6 +1359,9 @@ extern "C" void __cdecl Cod2_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t*
     int a = PlayerOf(attacker);
     if (a >= 0 && a != n && !FriendlyFire()) return;  // sin fuego amigo un jugador no lastima a otro (a si mismo si)
     if (g_downed[n]) return;       // caido: ya no recibe dano
+    // En el vehiculo que maneja el host (el blindado de toujane_ride) el juego no le saca vida al que maneja; el remoto va
+    // enganchado al mismo vehiculo y lo volteaban en unos segundos.
+    if (n && g_rideParent[n] && *(int*)(g_rideParent[n] + 0xf4) == 0) return;
     // El dano final depende de la parte del cuerpo y la dificultad (G_Damage lo escala): se aplica con la vida
     // inflada para que no muera adentro, se mide cuanto bajo y recien ahi se decide entre herido, caido o muerto.
     constexpr int BOOST = 100000;
@@ -1796,13 +1815,13 @@ void SendRejoin(const sockaddr_in& to, bool now = false)
 // de cargar el mapa sale en G_InitGame, con la tabla del host a medio armar (las 4 fijas): el que se une registraba esas
 // y el resto en el orden de su nivel, mientras que el host suma primero las que trae de la mision anterior. Los numeros
 // de arma no coincidian y el remoto veia otras armas, una de mas (issue #26). Si no coincide, que cargue de nuevo, ya
-// con la tabla completa (una vez por minuto, por si un arma no se puede registrar alla).
+// con la tabla completa (3 veces por minuto, por si un arma no se puede registrar alla).
 bool JoinerWeaponsMatch(const sockaddr_in& from, const uint8_t* body, int len)
 {
+    if (len <= 0 || body[len - 1]) return true;
     const char* end = (const char*)body + len;
-    const char* at = JoinName(body, len);
-    if (!*at) return true;
-    at += strlen(at) + 1;  // despues del nombre: las armas
+    const char* at = (const char*)body + strlen((const char*)body) + 1;  // despues del mapa: el nombre (vacio sin Steam)
+    if (at < end) at += strlen(at) + 1;                                   // y despues las armas
     int count = *(int*)WEAPON_COUNT, i = 1;
     for (; i <= count && i < MAX_WEAPONS; ++i) {
         const uint8_t* def = ((const uint8_t**)WEAPON_DEFS)[i];
@@ -1812,17 +1831,39 @@ bool JoinerWeaponsMatch(const sockaddr_in& from, const uint8_t* body, int len)
         if (_stricmp(mine, theirs)) {
             static sockaddr_in last;
             static DWORD lastAt;
-            if (SameAddr(last, from) && GetTickCount() - lastAt < 60000) {
+            static int tries;  // el aviso es UDP: si se pierde, el que se une vuelve a pedir al segundo
+            if (!SameAddr(last, from) || GetTickCount() - lastAt >= 60000) tries = 0;
+            if (tries >= 3) {
                 Log("host: el arma %d del jugador que entra sigue distinta (%s aca, %s alla): entra igual", i, mine, theirs);
                 return true;
             }
-            last = from, lastAt = GetTickCount();
+            last = from, lastAt = GetTickCount(), ++tries;
             Log("host: el arma %d del jugador que entra es otra (%s aca, %s alla): que cargue de nuevo", i, mine, theirs);
             return false;
         }
     }
     return true;
 }
+
+// El juego tiene 33 objetivos para la IA (32 soldados y el jugador). Con el nivel lleno, ClientConnect cortaba la partida
+// del host con "No sentient for player" (toujane_ride elegida del menu, issue #33) y ademas salia con la init de caminos
+// tapada (ver abajo): en la carga siguiente el nivel no la hacia y se cerraba en 0x518c50.
+constexpr uintptr_t LEVEL_SENTIENTS = 0x1c60518;
+int FreeSentients()
+{
+    const uint8_t* s = *(const uint8_t**)LEVEL_SENTIENTS;
+    int free = 0;
+    for (int i = 0; s && i < 33; ++i) free += !s[i * 0x44 + 0x3e];
+    return free;
+}
+constexpr char PATH_INIT_BYTES[] = "\xe8\x73\xdc\x02\x00";
+void RestorePathInit()
+{
+    if (!memcmp((void*)PATH_INIT_CALL, "\x0F\x1F\x44\x00\x00", 5)) hook::Write(PATH_INIT_CALL, PATH_INIT_BYTES, 5);
+}
+
+// el pedido de entrada que espera un lugar: se atiende apenas muere un soldado (ver HostWaitingJoin)
+struct { sockaddr_in from; uint8_t body[MOD_PACKET]; int len; DWORD at; } g_waitJoin;
 
 void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
 {
@@ -1854,6 +1895,13 @@ void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
             Packet(M_FULL).Send(from);
             return;
         }
+        if (!restored && !FreeSentients()) {
+            if (!g_waitJoin.at) Log("host: el nivel tiene 32 soldados, el jugador %d entra cuando haya lugar", n + 1);
+            g_waitJoin.from = from, g_waitJoin.len = len > MOD_PACKET ? MOD_PACKET : len, g_waitJoin.at = GetTickCount();
+            memcpy(g_waitJoin.body, body, g_waitJoin.len);
+            return;
+        }
+        g_waitJoin.at = 0;
         g_remote[n] = {true, from};
         g_joinedAt[n] = g_lastHeard[n] = GetTickCount();
         g_squadRuns[n] = 0;
@@ -1876,12 +1924,9 @@ void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
         *(uint8_t**)(Entity(n) + GE_CLIENT) = GClient(n);  // G_FreeEntity lo borra si el lugar quedo vacio
         // ClientConnect empieza con la init de caminos de la IA (call 0x516bc0), pensada para el inicio del nivel: a
         // mitad de partida deja una lista circular y el juego se cuelga (igual que en CoD1). Se saltea.
-        uint8_t saved[5];
-        memcpy(saved, (void*)PATH_INIT_CALL, 5);
-        bool skip = !memcmp(saved, "\xe8\x73\xdc\x02\x00", 5);
-        if (skip) hook::Write(PATH_INIT_CALL, "\x0F\x1F\x44\x00\x00", 5);
+        if (!memcmp((void*)PATH_INIT_CALL, PATH_INIT_BYTES, 5)) hook::Write(PATH_INIT_CALL, "\x0F\x1F\x44\x00\x00", 5);
         ClientConnect(n);
-        if (skip) hook::Write(PATH_INIT_CALL, saved, 5);
+        RestorePathInit();
         ClientBegin(n);
         *(int*)(GClient(n) + PS_CLIENTNUM) = n;
         CopyLoadout(n);
@@ -1898,6 +1943,15 @@ void HostJoin(const sockaddr_in& from, const uint8_t* body, int len)
     Packet p(M_ACCEPT);
     p.Put<int>(n);
     p.Send(from);
+}
+
+// cada frame: con un pedido esperando, entra apenas hay lugar (los soldados nuevos lo ocupan enseguida)
+void HostWaitingJoin()
+{
+    if (!g_waitJoin.at || !FreeSentients()) return;
+    bool fresh = GetTickCount() - g_waitJoin.at < 3000;  // el que se une repite el pedido cada segundo
+    g_waitJoin.at = 0;
+    if (fresh) HostJoin(g_waitJoin.from, g_waitJoin.body, g_waitJoin.len);
 }
 
 void ApplyRide(int n);
@@ -1977,6 +2031,7 @@ void AngleAxis(const float* angles, float* f, float* r, float* u)  // AngleVecto
     u[0] = cr * sp * cy + sr * sy, u[1] = cr * sp * sy - sr * cy, u[2] = cr * cp;
 }
 
+extern bool g_rideFollow[MAX_CLIENTS], g_hostCarried;
 // pone al remoto n en su lugar sobre el vehiculo (posicion del jugador, de la entidad y del estado que se manda)
 void ApplyRide(int n)
 {
@@ -1987,6 +2042,7 @@ void ApplyRide(int n)
     const float* o = (const float*)(parent + GE_CURRENT_ORIGIN);
     const float* d = g_rideOffset[n];
     for (int i = 0; i < 3; ++i) pos[i] = o[i] + f[i] * d[0] + r[i] * d[1] + u[i] * d[2];
+    if (g_rideFollow[n]) memcpy(pos, GClient(0) + PS_ORIGIN, 12);
     memcpy(GClient(n) + PS_ORIGIN, pos, 12);
     memset(GClient(n) + PS_VELOCITY, 0, 12);
     memcpy(Entity(n) + GE_CURRENT_ORIGIN, pos, 12);
@@ -2027,74 +2083,142 @@ bool LinkTo(int n, uint8_t* parent)
 
 // Armas fijas que el juego usa como vehiculo (la flak 88 de decoytown, "german_artillery_flak88"): el remoto no se sube
 // con el host, como en CoD1/UO (issue #28)
-bool FixedGun(uint8_t* ent)
+const char* ClientModelName(uint8_t* ent)  // primer modelo de la entidad
 {
     uint8_t* d = ClientDObj((int)(ent - (uint8_t*)G_ENTITIES) / GENTITY_SIZE);
-    const char* name = d && d[0x18] ? ModelName(*(void**)(d + 0x1c)) : "";
+    return d && d[0x18] ? ModelName(*(void**)(d + 0x1c)) : "";
+}
+bool FixedGun(uint8_t* ent)
+{
+    const char* name = ClientModelName(ent);
     return strstr(name, "artillery") || strstr(name, "flak") || strstr(name, "turret");
 }
 
-DWORD g_rideDrop[MAX_CLIENTS];  // el host se bajo: el remoto baja a su lado cuando el host pisa (ver HostRides)
+constexpr int GE_INUSE = 0xa4;  // r.inUse (como lo mira getent, 0x4fa0e0)
+// Clase de una entidad (ent+0x118, numero de string de los scripts: el campo que busca G_Find en 0x4d7850)
+const char* ClassName(const uint8_t* ent)
+{
+    uint16_t c = *(const uint16_t*)(ent + 0x118);
+    return c ? (const char*)(*(uintptr_t*)SL_STRINGS + 4 + c * 8) : "";
+}
+
+// Lo que lleva al host: la entidad a la que esta enganchado (linkto, playerlinkto...) o el vehiculo que maneja (useby:
+// el blindado de toujane_ride, vehiculo +0xf4 = quien lo usa). follow = no es un vehiculo sino algo con lo que el script
+// mueve al host: el script_origin de la cuerda de duhoc_assault o el de la bajada del tanque de toujane, o el modelo
+// animado de una explosion (el host sigue un hueso y la entidad no se mueve). Ahi el remoto va en el lugar exacto del
+// host: 45 unidades atras del host en la cuerda es adentro del acantilado, y atado al modelo animado quedaba clavado
+// donde empezo la animacion (issues #30 y #33).
+uint8_t* HostCarrier(bool* follow)
+{
+    uint8_t* parent = LinkParent(0);
+    *follow = false;
+    if (!parent) {
+        for (int e = MAX_CLIENTS; e < MAX_ENTS && !parent; ++e) {
+            uint8_t* v = Entity(e);
+            if (v[GE_INUSE] && *(int*)(v + 0xf4) == 0 && !strcmp(ClassName(v), "script_vehicle")) parent = v;
+        }
+        return parent && !FixedGun(parent) ? parent : nullptr;
+    }
+    if (FixedGun(parent)) return nullptr;
+    *follow = strcmp(ClassName(parent), "script_vehicle") && !strstr(ClientModelName(parent), "vehicle");
+    return parent;
+}
+
+DWORD g_rideDrop[MAX_CLIENTS];   // el host se bajo: el remoto baja a su lado cuando el host pisa
+bool g_rideFollow[MAX_CLIENTS];  // va en el lugar exacto del host (ver HostCarrier)
+bool g_hostCarried;              // algo lleva al host en este frame
 
 void HostRides()
 {
-    uint8_t* parent = LinkParent(0);
-    if (parent && FixedGun(parent)) parent = nullptr;
+    bool follow;
+    uint8_t* parent = HostCarrier(&follow);
+    g_hostCarried = parent;
     for (int n = 1; n < MAX_CLIENTS; ++n) {
         if (!g_remote[n].active || *(int*)(GClient(n) + GC_CONNECTED) != 2) {
             g_rideParent[n] = nullptr;
+            g_rideDrop[n] = 0;
             continue;
         }
         uint8_t* mine = LinkParent(n);
-        if (parent && mine != parent) {
-            if (mine) Unlink(n);
-            // sobre el vehiculo, atras del host y a un costado (segun hacia donde mira el vehiculo)
-            const float* host = (const float*)(GClient(0) + PS_ORIGIN);
-            float yaw = *(float*)(parent + GE_ANGLES + 4) * 3.14159265f / 180;
-            float side = (n == 2 ? -1.0f : 1.0f) * (n == 3 ? 50.0f : 25.0f), back = -45;
-            float spot[3] = {host[0] + back * cosf(yaw) - side * sinf(yaw), host[1] + back * sinf(yaw) + side * cosf(yaw),
-                             host[2]};
-            float f[3], r[3], u[3], rel[3];
-            AngleAxis((const float*)(parent + GE_ANGLES), f, r, u);
-            for (int i = 0; i < 3; ++i) rel[i] = spot[i] - ((const float*)(parent + GE_CURRENT_ORIGIN))[i];
-            g_rideOffset[n][0] = rel[0] * f[0] + rel[1] * f[1] + rel[2] * f[2];
-            g_rideOffset[n][1] = rel[0] * r[0] + rel[1] * r[1] + rel[2] * r[2];
-            g_rideOffset[n][2] = rel[0] * u[0] + rel[1] * u[1] + rel[2] * u[2];
-            memcpy(Entity(n) + GE_CURRENT_ORIGIN, spot, 12);
-            bool ok = LinkTo(n, parent);
-            Log("jugador %d: %s al vehiculo %d", n + 1, ok ? "enganchado" : "no se pudo enganchar",
-                (int)(parent - (uint8_t*)G_ENTITIES) / GENTITY_SIZE);
-            g_rideParent[n] = ok ? parent : nullptr;
+        if (parent) {
+            g_rideDrop[n] = 0;
+            if (mine != parent || g_rideParent[n] != parent) {
+                if (mine) Unlink(n);
+                float spot[3];
+                memcpy(spot, GClient(0) + PS_ORIGIN, 12);
+                if (!follow) {  // sobre el vehiculo, atras del host y a un costado (segun hacia donde mira el vehiculo)
+                    float yaw = *(float*)(parent + GE_ANGLES + 4) * 3.14159265f / 180;
+                    float side = (n == 2 ? -1.0f : 1.0f) * (n == 3 ? 50.0f : 25.0f), back = -45;
+                    spot[0] += back * cosf(yaw) - side * sinf(yaw);
+                    spot[1] += back * sinf(yaw) + side * cosf(yaw);
+                }
+                float f[3], r[3], u[3], rel[3];
+                AngleAxis((const float*)(parent + GE_ANGLES), f, r, u);
+                for (int i = 0; i < 3; ++i) rel[i] = spot[i] - ((const float*)(parent + GE_CURRENT_ORIGIN))[i];
+                g_rideOffset[n][0] = rel[0] * f[0] + rel[1] * f[1] + rel[2] * f[2];
+                g_rideOffset[n][1] = rel[0] * r[0] + rel[1] * r[1] + rel[2] * r[2];
+                g_rideOffset[n][2] = rel[0] * u[0] + rel[1] * u[1] + rel[2] * u[2];
+                memcpy(Entity(n) + GE_CURRENT_ORIGIN, spot, 12);
+                bool ok = LinkTo(n, parent), first = g_rideParent[n] != parent;
+                g_rideParent[n] = parent;
+                g_rideFollow[n] = follow;
+                if (first)
+                    Log("jugador %d: %s %d (%s, %s)%s", n + 1, follow ? "va con el host, que lo mueve" : "enganchado al vehiculo",
+                        (int)(parent - (uint8_t*)G_ENTITIES) / GENTITY_SIZE, ClassName(parent), ClientModelName(parent),
+                        ok ? "" : ", sin enganche");
+            }
             ApplyRide(n);
-        } else if (!parent && mine && mine == g_rideParent[n]) {
-            Unlink(n);
+            continue;
+        }
+        // El host quedo suelto. El script suele borrar en el acto lo que lo llevaba, y el juego ya solto al remoto
+        // (mine nulo): cuenta igual. Sin bajarlo quedaba donde iba, arriba del vehiculo o adentro del acantilado.
+        if (g_rideParent[n]) {
+            if (mine == g_rideParent[n]) Unlink(n);
             g_rideParent[n] = nullptr;
+            g_rideFollow[n] = false;
             g_rideDrop[n] = GetTickCount();
             Log("jugador %d: se suelta del vehiculo", n + 1);
-        } else if (mine && mine == g_rideParent[n]) {
-            ApplyRide(n);
         }
-        // Al soltarlo quedaba donde iba, arriba del vehiculo (la caja del camion de toujane, encerrada por el clip del
-        // vehiculo), mientras el script bajaba al host al piso: el remoto no podia bajarse (issue #30). Va donde quedo el
-        // host en cuanto este pisa (los jugadores no chocan entre ellos), o a los 1,5 s.
-        if (g_rideDrop[n] && !parent && !mine &&
+        // va donde quedo el host en cuanto este pisa (los jugadores no chocan entre ellos), o a los 1,5 s
+        if (g_rideDrop[n] && !LinkParent(n) &&
             (*(int*)(GClient(0) + PS_GROUNDENT) != 0x7ff || GetTickCount() - g_rideDrop[n] > 1500)) {
             g_rideDrop[n] = 0;
             const float* host = (const float*)(GClient(0) + PS_ORIGIN);
             memcpy(GClient(n) + PS_ORIGIN, host, 12);
             memset(GClient(n) + PS_VELOCITY, 0, 12);
             memcpy(Entity(n) + GE_CURRENT_ORIGIN, host, 12);
-            Log("jugador %d: baja del vehiculo junto al host (%.0f %.0f %.0f)", n + 1, host[0], host[1], host[2]);
-        } else if (parent || mine) {
-            g_rideDrop[n] = 0;
+            memcpy(Entity(n) + 0x20, host, 12);  // es.pos.trBase
+            Log("jugador %d: baja junto al host (%.0f %.0f %.0f)", n + 1, host[0], host[1], host[2]);
         }
+    }
+}
+
+// Remoto sin ninguna arma mientras el host tiene: entro cuando el script tenia al host desarmado (la lancha de
+// duhoc_assault, takeallweapons) y las armas que da despues son solo para level.player. Recibe el equipo del host, con
+// 1 s sin cambios (el script las da de a una), y su cliente elige el arma con el mismo aviso que al levantar una.
+void HostArmRemotes()
+{
+    static uint8_t was[16];
+    static DWORD since;
+    const uint8_t* bits = GClient(0) + 0x518;  // un bit por arma (ver Cmd_Weapons)
+    if (memcmp(was, bits, 16)) memcpy(was, bits, 16), since = GetTickCount();
+    int weapon = *(int*)(GClient(0) + PS_WEAPON);
+    if (!weapon || g_hostCarried || g_downed[0] || GetTickCount() - since < 1000) return;
+    static const uint8_t none[16] = {};
+    for (int n = 1; n < MAX_CLIENTS; ++n) {
+        if (!g_remote[n].active || *(int*)(GClient(n) + GC_CONNECTED) != 2 || g_downed[n]) continue;
+        if (memcmp(GClient(n) + 0x518, none, 16)) continue;
+        CopyLoadout(n);
+        int w = weapon, who = n;
+        asm volatile("call *%2" : "+a"(w), "+S"(who) : "r"((uintptr_t)0x532060) : "ecx", "edx", "memory");  // "sw %i"
+        Log("jugador %d: no tenia armas, recibe las del host (%d en la mano)", n + 1, weapon);
     }
 }
 
 void HostCatchUp()
 {
     const float* host = (const float*)(GClient(0) + PS_ORIGIN);
-    bool hostLinked = LinkParent(0);
+    bool hostLinked = LinkParent(0) || g_hostCarried;
     // el script movio al host de golpe (moscow: del punto de inicio al camion, ~575 unidades, despues del clic): los
     // remotos quedaban encerrados en el punto de inicio. Lo siguen en cuanto el host pisa o queda quieto 1 s (CoD1)
     static float prevHost[3];
@@ -2169,8 +2293,7 @@ constexpr uintptr_t G_FREE_ENTITY = 0x4d7c30;  // cdecl (gentity)
 // Sentient_Free 0x514d50 (cdecl) los suelta. G_FreeEntity suelta el de ent+0x104, pero tras cargar una partida y volver
 // a entrar el remoto puede quedar con otro en uso apuntando a su entidad: un soldado que lo tenia de enemigo leia la
 // entidad ya borrada y el host se caia (0x4e8b76, ent->client nulo).
-constexpr uintptr_t LEVEL_SENTIENTS = 0x1c60518, SENTIENT_FREE = 0x514d50;
-constexpr int GE_INUSE = 0xa4;  // r.inUse (como lo mira getent, 0x4fa0e0)
+constexpr uintptr_t SENTIENT_FREE = 0x514d50;
 void FreeSentientsOf(int n)  // los que siguen en uso apuntando a la entidad n, que ya esta libre
 {
     uint8_t* sentients = *(uint8_t**)LEVEL_SENTIENTS;
@@ -2282,6 +2405,7 @@ void HostSendSnapshots()
     HostDropGhosts();
     HostRides();
     HostCatchUp();
+    HostArmRemotes();
     static DWORD lastLog;
     bool log = GetTickCount() - lastLog > 2000;
     if (log) lastLog = GetTickCount();
@@ -2434,7 +2558,7 @@ void Poll()
                     freed, trees);
                 Status("Connected to the host as player %d.", g_slot + 1);
             } else if (type == M_REJOIN && !g_mapLoadSince && bodyLen > 1 && !buf[len - 1] &&
-                       (g_joined || _stricmp((const char*)body, LevelMap()))) {
+                       (g_joined || _stricmp((const char*)body, LevelMap()) || HostWeaponsDiffer(body, bodyLen))) {
                 // El host cargo un punto de control o paso a otro nivel (su hora vuelve atras o empieza de nuevo y el
                 // cliente de aca no acepta snapshots mas viejos que los que ya mostro), o este juego esta en otro mapa
                 // o en el menu: se carga el mapa del host y, al terminar (G_InitGame), se vuelve a pedir entrar.
@@ -2773,7 +2897,8 @@ extern "C" void __cdecl Cod2_GameCommand(int client, const char* text)
                  : "eax", "edx", "memory");
 }
 
-// El cambio de arma del host ("sw %i" y "offhand %i", 0x4e5d80: al levantar un arma, switchToWeapon) va directo a
+// El cambio de arma del host ("sw %i" y "offhand %i"; 0x532060 y 0x5320b0 al levantar un arma y switchToWeapon, 0x4e5d80
+// al cargar una partida) va directo a
 // SV_SendServerCommand (0x44a3b0, ECX = cliente) sin pasar por Cod2_GameCommand: les llegaba a los remotos con el bloque
 // del host y el que tenia esa arma cambiaba a ella (issue #29). Con la misma marca que los avisos.
 extern "C" void __cdecl Cod2_SwitchCommand(uint8_t* cl, const char* text)
@@ -2846,6 +2971,7 @@ extern "C" int __cdecl Cod2_Snapshot()
         HostRemoteHealth();
         HostBodies();
         HostMirrorSentients();
+        HostWaitingJoin();
         ShowTurrets(g_hostHiddenTurrets, g_hostHiddenCount);  // por si Cod2_AfterSnapshot no corrio
         PlayersAsBodies(true);  // Cod2_AfterSnapshot lo deshace despues del snapshot local
         HostSendSnapshots();
@@ -2909,6 +3035,122 @@ extern "C" int __cdecl Cod2_KeepDObj(int e, uintptr_t caller)
     return 1;
 }
 
+// coop2where -> lugar, piso, enganche y vida de cada jugador, y cuantos objetivos de la IA quedan libres
+void Cmd_Where()
+{
+    const uint8_t* sent = *(const uint8_t**)0x1c60518;
+    int free = 0;
+    for (int i = 0; sent && i < 33; ++i) free += !sent[i * 0x44 + 0x3e];
+    for (int n = 0; n < MAX_CLIENTS; ++n) {
+        if (*(int*)(GClient(n) + GC_CONNECTED) != 2) continue;
+        const float* o = (const float*)(GClient(n) + PS_ORIGIN);
+        uint8_t* l = LinkParent(n);
+        Log("coop2where %d: %.0f %.0f %.0f, piso %x, enganche %d, vida %d, arma %d, objetivos libres %d", n + 1, o[0], o[1],
+            o[2], *(int*)(GClient(n) + 0x60), l ? (int)(l - (uint8_t*)G_ENTITIES) / GENTITY_SIZE : -1,
+            *(int*)(Entity(n) + GE_HEALTH), *(int*)(GClient(n) + 0xb0), free);
+    }
+}
+#ifdef COOP_PRUEBAS
+// Comandos de los builds de prueba (-DCOOP_PRUEBAS):
+// coop2endmission -> fin de mision como en el juego (maps/_endmission::nextmission: armas que se conservan, mapa que
+//   sigue y missionsuccess)
+// coop2kill <jugador 1-4> -> ese jugador mata al soldado enemigo mas cercano (G_Damage con el de atacante)
+// coop2select <arma> -> al host se le elige esa arma como al levantarla (0x532060: ESI = cliente, EAX = arma)
+// coop2goto <targetname> -> lleva al host al medio de esa entidad (absmin/absmax en ent+0xc4/+0xd0)
+// coop2fillsent <0|1> -> ocupa (o suelta) todos los objetivos libres de la IA, como con 32 soldados vivos
+int g_endMission;
+void RunEntThread(int ent, int handle);
+void TestHandles()
+{
+    static const char file[] = "maps/_endmission", label[] = "nextmission";
+    g_endMission = 0;
+    if (!((int(__cdecl*)(const char*))0x45e060)(file)) return;
+    uintptr_t h = (uintptr_t)file;
+    asm volatile("push %1\n\tcall *%2\n\tadd $4, %%esp" : "+a"(h) : "r"(label), "r"((uintptr_t)0x45dc30)
+                 : "ecx", "edx", "memory");
+    g_endMission = (int)h;
+}
+void Cmd_EndMission()
+{
+    Log("coop2endmission: %d", g_endMission);
+    RunEntThread(0, g_endMission);
+}
+void Cmd_Kill()
+{
+    const char** argv = (const char**)0x6bb680;
+    int n = *(int*)0x6c0280 < 2 ? -1 : atoi(argv[1]) - 1, best = -1;
+    if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
+    float bestD = 1e30f;
+    const float* o = (const float*)(GClient(n) + PS_ORIGIN);
+    for (int e = MAX_CLIENTS; e < MAX_ENTS; ++e) {
+        uint8_t* a = Entity(e);
+        uint8_t* s = a[0xa4] && a[0] == 9 ? *(uint8_t**)(a + 0x104) : nullptr;  // en uso, soldado, su sentient (+4 equipo)
+        if (!s || *(int*)(a + GE_HEALTH) <= 0 || *(int*)(s + 4) != 1) continue;
+        const float* q = (const float*)(a + 0xdc);
+        float d = (q[0] - o[0]) * (q[0] - o[0]) + (q[1] - o[1]) * (q[1] - o[1]) + (q[2] - o[2]) * (q[2] - o[2]);
+        if (d < bestD) bestD = d, best = e;
+    }
+    if (best < 0) { Log("coop2kill: no hay enemigos vivos"); return; }
+    uint8_t* a = Entity(best);
+    float dir[3] = {1, 0, 0}, point[3];
+    memcpy(point, a + 0xdc, 12);
+    point[2] += 40;
+    Log("coop2kill %d: soldado %d a %.0f, vida %d", n + 1, best, sqrtf(bestD), *(int*)(a + GE_HEALTH));
+    Cod2_GDamage(a, Entity(n), Entity(n), dir, point, 5000, 0, 2, 0);
+    Log("coop2kill: queda con vida %d", *(int*)(a + GE_HEALTH));
+}
+void Cmd_Select()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 2) return;
+    int w = atoi(argv[1]), who = 0;
+    Log("coop2select %d", w);
+    asm volatile("call *%2" : "+a"(w), "+S"(who) : "r"((uintptr_t)0x532060) : "ecx", "edx", "memory");
+}
+void Cmd_Goto()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 2) return;
+    for (int e = MAX_CLIENTS; e < MAX_ENTS; ++e) {
+        uint8_t* a = Entity(e);
+        if (!a[0xa4]) continue;
+        for (int o = 0x118; o < 0x124; o += 2) {
+            uint16_t h = *(uint16_t*)(a + o);
+            if (!h || strcmp((const char*)(*(uintptr_t*)SL_STRINGS + 4 + h * 8), argv[1])) continue;
+            const float *lo = (const float*)(a + 0xc4), *hi = (const float*)(a + 0xd0);
+            if (hi[2] < -5000) { Log("coop2goto %s: apagado", argv[1]); return; }  // triggerOff lo baja 10000
+            // al medio (abajo puede ser bajo el terreno), mirando a yaw 90: G_SetOrigin 0x4e8890 (EAX, EDX), SetClientViewAngle 0x4e8940 (ESI, EAX)
+            float to[3] = {(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2}, ang[3] = {0, 90, 0};
+            uint8_t* h0 = Entity(0);
+            float *pt = to, *pa = ang;
+            asm volatile("call *%3" : "+a"(h0), "+d"(pt) : "m"(to), "r"((uintptr_t)0x4e8890) : "ecx", "memory", "cc", "st");
+            uint8_t* h1 = Entity(0);
+            asm volatile("call *%3" : "+a"(pa), "+S"(h1) : "m"(ang), "r"((uintptr_t)0x4e8940) : "ecx", "edx", "memory", "cc", "st");
+            memset(GClient(0) + PS_VELOCITY, 0, 12);
+            *(int*)(Entity(0) + GE_HEALTH) = 5000;  // que no lo maten mientras se prueba
+            Log("coop2goto %s: entidad %d (+%x), %.0f %.0f %.0f a %.0f %.0f %.0f", argv[1], e, o, lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]);
+            return;
+        }
+    }
+    Log("coop2goto %s: no esta", argv[1]);
+}
+void Cmd_FillSent()
+{
+    const char** argv = (const char**)0x6bb680;
+    static bool mine[33];
+    uint8_t* sent = *(uint8_t**)0x1c60518;
+    if (*(int*)0x6c0280 < 2 || !sent) return;
+    bool fill = atoi(argv[1]);
+    int count = 0;
+    for (int i = 0; i < 33; ++i) {
+        uint8_t* s = sent + i * 0x44;
+        if (fill && !s[0x3e]) memset(s, 0, 0x44), *(uint8_t**)s = Entity(0), s[0x3e] = 1, mine[i] = true, ++count;
+        else if (!fill && mine[i]) s[0x3e] = 0, mine[i] = false, ++count;
+    }
+    Log("coop2fillsent %d: %d lugares", fill, count);
+}
+#endif
+
 void RegisterCommands()
 {
     static bool done;
@@ -2923,6 +3165,14 @@ void RegisterCommands()
     Cmd_AddCommand("coop2touch", Cmd_Touch);
     Cmd_AddCommand("coop2msg", Cmd_Msg);
     Cmd_AddCommand("coop2save", Cmd_Save);
+    Cmd_AddCommand("coop2where", Cmd_Where);
+#ifdef COOP_PRUEBAS
+    Cmd_AddCommand("coop2endmission", Cmd_EndMission);
+    Cmd_AddCommand("coop2kill", Cmd_Kill);
+    Cmd_AddCommand("coop2select", Cmd_Select);
+    Cmd_AddCommand("coop2fillsent", Cmd_FillSent);
+    Cmd_AddCommand("coop2goto", Cmd_Goto);
+#endif
     Cmd_AddCommand("coop2clientcs", Cmd_ClientCs);
     Cmd_AddCommand("coop2weapons", Cmd_Weapons);
     Cmd_AddCommand("coop2joinsteam", Cmd_JoinSteam);
@@ -3016,7 +3266,7 @@ extern "C" void __cdecl Cod2_PrintMessage(int channel, const char* text)
 {
     static int lines;  // > 0: copiando las lineas de un error de script
     if (text && strstr(text, "script runtime error")) lines = 20;
-    if (text && lines > 0) {
+    if (text && lines > 0 && text[strspn(text, " \r\n")]) {
         --lines;
         char line[400];
         snprintf(line, sizeof line, "%s", text);
@@ -3112,16 +3362,26 @@ extern "C" void __cdecl Cod2_AfterSnapshot()
 // llamada en 0x4eb551) se busca animscripts/squadmanager::addPlayerToSquad, y el host la corre una vez sobre cada
 // remoto (HostSquads).
 int g_squadHandle;
-extern "C" void __cdecl Cod2_BeforeEndLoadScripts()
+// battlechatter_ai::removeFromSystem: deja battleChatter en false, como tiene el script a level.player. Sin ese campo,
+// al matar el remoto a un soldado, aiDeathEventThread cortaba la partida del host con "cannot cast undefined to bool"
+// (battlechatter_ai.gsc 692, attacker.battleChatter; el cartel decia squadmanager.gsc 389, issue #33).
+int g_noChatterHandle;
+int ScriptHandle(const char* file, const char* label)
 {
-    static const char file[] = "animscripts/squadmanager", label[] = "addPlayerToSquad";
-    g_squadHandle = 0;
-    if (!((int(__cdecl*)(const char*))0x45e060)(file)) return;  // Scr_LoadScript: ya cargado por animscripts/init
+    if (!((int(__cdecl*)(const char*))0x45e060)(file)) return 0;  // Scr_LoadScript: ya cargado por animscripts/init
     uintptr_t h = (uintptr_t)file;  // Scr_GetFunctionHandle 0x45dc30: EAX = archivo, cdecl (etiqueta)
     asm volatile("push %1\n\tcall *%2\n\tadd $4, %%esp" : "+a"(h) : "r"(label), "r"((uintptr_t)0x45dc30)
                  : "ecx", "edx", "memory");
-    g_squadHandle = (int)h;
-    Log("scripts: %s::%s = %d", file, label, g_squadHandle);
+    Log("scripts: %s::%s = %d", file, label, (int)h);
+    return (int)h;
+}
+extern "C" void __cdecl Cod2_BeforeEndLoadScripts()
+{
+#ifdef COOP_PRUEBAS
+    TestHandles();
+#endif
+    g_squadHandle = ScriptHandle("animscripts/squadmanager", "addPlayerToSquad");
+    g_noChatterHandle = ScriptHandle("animscripts/battlechatter_ai", "removeFromSystem");
 }
 void RunEntThread(int ent, int handle)  // como 0x4f603e: Scr_ExecEntThreadNum 0x46db10 + Scr_FreeThread 0x464ea0
 {
@@ -3149,6 +3409,7 @@ void HostSquads()
     for (int n = 1; n < MAX_CLIENTS; ++n) {
         if (!g_remote[n].active || g_squadRuns[n] || !PlayerIn(n) || now - g_joinedAt[n] < 5000) continue;
         RunEntThread(n, g_squadHandle);
+        RunEntThread(n, g_noChatterHandle);
         g_squadRuns[n] = 1;
         Log("host: jugador %d agregado al squad de los scripts", n + 1);
     }
@@ -3452,6 +3713,10 @@ extern "C" void __cdecl Cod2_SetupClients()
         Log("host: jugador %d, que cargue %s", n + 1, MapName());
     }
     for (auto& r : g_remote) r.active = false;
+    RestorePathInit();  // si un error corto un ClientConnect por la mitad
+    g_waitJoin.at = 0;
+    memset(g_rideDrop, 0, sizeof g_rideDrop);
+    g_hostCarried = false;
     for (int n = 0; n < MAX_CLIENTS; ++n) g_bodyTree[n] = nullptr, g_bodyAnim[n] = -1;  // las tablas de DObj se vacian
     memset(g_ownTree, 0, sizeof g_ownTree);
     memset(g_downed, 0, sizeof g_downed);
@@ -3531,6 +3796,12 @@ void Install()
     CallTo(SNAPSHOT_CALL, (void*)Cod2_SnapshotStub, 5);
     CallTo(CGAME_SNAP_CALL, (void*)Cod2_CgameSnapStub, 5);
     if (Expect(0x42edea, "\xe8\xb1\x02\x02\x00", 5)) CallTo(0x42edea, (void*)Cod2_ComFrameStub, 5);  // Com_Frame
+    for (uintptr_t at : {0x53207b, 0x5320a3, 0x5320cb, 0x5320f3}) {  // "sw %i" y "offhand %i" (a todos y al cliente 0)
+        int32_t rel = (int32_t)(0x44a3b0 - (at + 5));
+        char want[5] = {'\xe8'};
+        memcpy(want + 1, &rel, 4);
+        if (Expect(at, want, 5)) CallTo(at, (void*)Cod2_SwitchCommandStub, 5);
+    }
     if (Expect(0x4e5db5, "\xe8\xf6\x45\xf6\xff", 5)) CallTo(0x4e5db5, (void*)Cod2_SwitchCommandStub, 5);  // "sw %i"
     if (Expect(0x4e5dff, "\xe8\xac\x45\xf6\xff", 5)) CallTo(0x4e5dff, (void*)Cod2_SwitchCommandStub, 5);  // "offhand %i"
     if (Expect(0x4e7ecb, "\xe8\x40\x0f\x00\x00", 5)) CallTo(0x4e7ecb, (void*)Cod2_ReloadStub, 5);  // ver Cod2_ReloadForClient

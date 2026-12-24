@@ -2438,6 +2438,8 @@ const uint32_t G_TRIGGER_RVA = g::uo ? 0x47450 : 0x43810;
 const uint32_t MULTI_TRIGGER_RVA = g::uo ? 0x475c0 : 0x43980;
 const uint8_t kMultiCoD1[7] = {0x51, 0x89, 0x86, 0x04, 0x02, 0x00, 0x00}, kMultiUO[7] = {0x51, 0x89, 0x86, 0x0C, 0x02, 0x00, 0x00};
 extern "C" void* g_useByTramp;
+extern "C" void* g_attackButtonTramp;
+extern "C" void Hook_AttackButton();
 extern "C" void Hook_UseBy();
 extern "C" void* g_turretOwnerTramp;
 extern "C" void Hook_TurretOwner();
@@ -2536,6 +2538,11 @@ void HookDamage(bool on)
         if (!memcmp(owner2, kImul, 6)) {
             g_turretOwnerTramp = hook::Inline((uintptr_t)owner2, (void*)Hook_TurretOwner, 6);
             Log("getturretowner: una torreta de un remoto cuenta como del host para los scripts");
+        }
+        uint8_t* attack = game + 0x17712;  // attackbuttonpressed (UO): mov eax, [esi+0x108] con esi = el jugador
+        if (g::uo && !memcmp(attack, "\x8B\x86\x08\x01\x00\x00", 6)) {
+            g_attackButtonTramp = hook::Inline((uintptr_t)attack, (void*)Hook_AttackButton, 6);
+            Log("attackbuttonpressed: con un remoto en la torreta vale su boton");
         }
         uint8_t* drop = game + TURRET_DROP_RVA;
         if (g::uo && !memcmp(drop, kTurretDrop, 9)) {
@@ -2918,6 +2925,8 @@ extern "C" void __cdecl UseTriggerBy(uint8_t* trigger, uint8_t* player)
 
 // ent useby(level.player) despues de que un remoto uso el disparador (bomber: "use_tg_turret waittill trigger;
 // tg_turret useby(level.player)" subia al host a la torreta que eligio el remoto, issue #16): la usa el remoto
+bool IsTurretEntity(uint8_t* ent) { return ent && (HasClassname(ent, "misc_turret") || HasClassname(ent, "misc_mg42")); }
+
 // Torreta que otro jugador ya usa (UO): el remoto que activaba el disparador de al lado se subia igual, al host lo bajaba
 // HostTurretUsers y lo mandaba a donde se subio el remoto, y al bajarse de la dorsal quedaba en un lugar falso, trabado
 // (issue #21). El uso se saltea sacandole a la torreta su funcion de usar (+0x1c0, la que llama useby en
@@ -2925,7 +2934,25 @@ extern "C" void __cdecl UseTriggerBy(uint8_t* trigger, uint8_t* player)
 extern "C" uint8_t* __cdecl UseByUser(uint8_t* user, uint8_t* target)
 {
     const UseGive& u = g_useGive;
-    if (!user || user != g::Entity(0) || !u.until || (int)(GetTickCount() - u.until) > 0) return user;
+    if (!user || user != g::Entity(0)) return user;
+    if (!u.until || (int)(GetTickCount() - u.until) > 0) {
+        // Sin un disparador recien usado por un remoto. Si la torreta queda lejos del host y al lado de un remoto, el que
+        // la quiso usar es el remoto: en bomber el script subia al host, que estaba en la otra punta del avion, y al
+        // bajarse volvia a donde estaba ("el cliente teletransporta al host entre torretas", issue #21).
+        if (!g::uo || !IsTurretEntity(target)) return user;
+        const float* at = (const float*)(target + g::GE_ORIGIN);
+        float hostD = sqrtf(Dist2(at, (const float*)(g::PlayerState(0) + 0x14)));
+        int who = 0;
+        float best = 150;
+        for (int n = 1; n < g::MAX_CLIENTS && hostD > 250; ++n) {
+            if (!S->remote[n].active || !PlayerInGame(n) || S->downed[n]) continue;
+            float d = sqrtf(Dist2(at, (const float*)(g::PlayerState(n) + 0x14)));
+            if (d < best) best = d, who = n;
+        }
+        Log("useby del script sobre el host (entidad %d, a %.0f del host): %s %d", (int)(target - g::sv_gentities) / g::sv_gentitySize,
+            hostD, who ? "es del jugador que esta al lado," : "la usa el jugador", who);
+        return who ? g::Entity(who) : user;
+    }
     if (!S->remote[u.n].active || !PlayerInGame(u.n)) return user;
     int t = target ? (int)(target - g::sv_gentities) / g::sv_gentitySize : -1;
     for (int m = 0; m < g::MAX_CLIENTS && target && !g_useSkipped; ++m) {
@@ -2965,11 +2992,46 @@ extern "C" void Hook_UseBy();
 // turret getturretowner(): con la torreta en manos de un remoto (ver UseByUser) el script recibe al host. bomber
 // pregunta si "el jugador" sigue en la torreta de arriba y si no, a los pocos avisos, falla la mision (issue #16).
 // Gancho en "imul eax, eax, <tamano de gentity>" con eax = numero del dueño.
+int g_turretUser, g_turretUserTime;  // remoto en la torreta que se acaba de consultar (0 = ninguno) y en que frame
 extern "C" int __cdecl TurretOwnerFor(int owner)
 {
-    if (owner < 1 || owner >= g::MAX_CLIENTS || !RemotePlayer(g::Entity(owner))) return owner;
-    return 0;
+    bool remote = owner >= 1 && owner < g::MAX_CLIENTS && RemotePlayer(g::Entity(owner));
+    g_turretUser = remote ? owner : 0;
+    g_turretUserTime = g::sv_time;
+    return remote ? 0 : owner;
 }
+// attackButtonPressed() de level.player justo despues (player_sidegun_handler, player_dorsal_handler y
+// player_tailgun_handler de bomber: "owner == level.player && level.player attackButtonPressed()" muestra la trazadora y
+// el fogonazo): miraba el boton del host y con el remoto en la torreta solo salian cuando disparaba el host (issue #21).
+// Vale el boton del que esta en esa torreta.
+extern "C" uint8_t* __cdecl AttackButtonOf(uint8_t* ent)
+{
+    if (ent != g::Entity(0) || !g_turretUser || g_turretUserTime != g::sv_time) return ent;
+    int n = g_turretUser;
+    g_turretUser = 0;
+    uint8_t* user = g::Entity(n);
+    if (!RemotePlayer(user)) return ent;
+    static DWORD last;
+    if ((*(uint8_t*)(g::PlayerState(n) + 0x829c) & 1) && GetTickCount() - last > 5000) {
+        last = GetTickCount();
+        Log("torreta: dispara el jugador %d, el script ve su boton", n);
+    }
+    return user;
+}
+extern "C" void* g_attackButtonTramp;
+void* g_attackButtonTramp;
+asm(R"(
+.intel_syntax noprefix
+.globl _Hook_AttackButton
+_Hook_AttackButton:
+    push esi
+    call _AttackButtonOf
+    add esp, 4
+    mov esi, eax
+    jmp dword ptr [_g_attackButtonTramp]
+.att_syntax
+)");
+extern "C" void Hook_AttackButton();
 extern "C" void* g_turretOwnerTramp;
 void* g_turretOwnerTramp;
 asm(R"(
