@@ -17,6 +17,7 @@
 #include "hook.h"
 #include "steam.h"
 #include "lobby.h"
+#include "compass.h"
 
 namespace {
 constexpr int MAX_CLIENTS = 4;
@@ -184,6 +185,9 @@ DWORD g_hostHeard;               // joiner: ultimo paquete del host
 DWORD g_levelStart;              // host: G_InitGame (nivel nuevo o partida cargada)
 bool g_downed[MAX_CLIENTS];      // host: caido esperando que lo levanten
 float g_reviveTime[MAX_CLIENTS]; // host: segundos que un companero lleva levantandolo
+// Caidos para la brujula (CompassFrame): el host los anota y se los manda a los demas mientras haya alguno (M_FALLEN)
+struct { uint8_t mask; float pos[MAX_CLIENTS][2]; DWORD at; } g_fallen;
+bool Fallen(int n) { return g_fallen.mask >> n & 1 && GetTickCount() - g_fallen.at < 500; }
 
 sockaddr_in g_host;
 bool g_joined;
@@ -366,7 +370,8 @@ constexpr int DOBJ_SIZE = 100, INFO_SIZE = 0x28, INFO_STATE = 0xc, INFO_STATE_SI
 constexpr uintptr_t CL_DOBJ_CREATE = 0x42f630;     // cdecl (modelos {XModel*, tag, sin colision}[], cantidad, arbol), EAX = entidad
 constexpr uintptr_t CL_DOBJ_FREE = 0x42f760;       // ECX = entidad
 constexpr uintptr_t XANIM_ALLOC_INFO = 0x478830;   // ESI = arbol, cdecl (nodo) -> info
-enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M', M_HINTS = 'H', M_MYMODELS = 'Y', M_SOUNDS = 'U' };
+enum : uint8_t { M_DOBJ = 'D', M_ANIM = 'N', M_ENTS = 'E', M_MODELS = 'M', M_HINTS = 'H', M_MYMODELS = 'Y', M_SOUNDS = 'U',
+                 M_FALLEN = 'W' };
 
 uint8_t* ClientDObj(int e)
 {
@@ -1452,6 +1457,25 @@ void HostDowned(float dt)
             SetDowned(n, false);
         }
     }
+}
+
+// host, en cada frame: quien esta caido y donde, para la brujula de todos. Un companero lejos no viene en el snapshot
+// (el host no lo ve), por eso va la posicion.
+void HostFallen()
+{
+    g_fallen.mask = 0;
+    for (int n = 0; n < MAX_CLIENTS; ++n) {
+        if (!g_downed[n] || !PlayerIn(n)) continue;
+        g_fallen.mask |= 1 << n;
+        memcpy(g_fallen.pos[n], GClient(n) + PS_ORIGIN, sizeof g_fallen.pos[n]);
+    }
+    if (!g_fallen.mask) return;
+    g_fallen.at = GetTickCount();
+    Packet p(M_FALLEN);
+    p.Put(g_fallen.mask);
+    p.Put(g_fallen.pos);
+    for (int n = 1; n < MAX_CLIENTS; ++n)
+        if (g_remote[n].active && PlayerIn(n)) p.Send(g_remote[n].addr);
 }
 
 // ---------- vida de los remotos ----------
@@ -2611,6 +2635,10 @@ void Poll()
                 JoinerApplyConfigs(body, bodyLen, CS_HINTS, MAX_HINTS, "texto de ayuda");
             } else if (type == M_SOUNDS && g_joined) {
                 JoinerApplyConfigs(body, bodyLen, CS_SOUNDS, MAX_SOUNDS, "sonido");
+            } else if (type == M_FALLEN && g_joined && bodyLen == 1 + (int)sizeof g_fallen.pos) {
+                g_fallen.mask = body[0];
+                memcpy(g_fallen.pos, body + 1, sizeof g_fallen.pos);
+                g_fallen.at = GetTickCount();
             } else if (type == M_DOBJ && g_joined) {
                 JoinerApplyDObjs(body, bodyLen);
             } else if (type == M_ANIM && g_joined) {
@@ -2991,6 +3019,7 @@ extern "C" int __cdecl Cod2_Snapshot()
         float dt = last ? (now - last) / 1000.0f : 0.05f;
         last = now;
         HostDowned(dt > 0.2f ? 0.2f : dt);
+        HostFallen();
         HostRemoteHealth();
         HostBodies();
         HostMirrorSentients();
@@ -3277,8 +3306,11 @@ void MenuPause()
 // 0x1c630bc[entidad] de la tabla 0xf79a88, 32 lugares de 0x18 bytes: hora, x, y, yaw). Los jugadores no son actores:
 // en coop cada juego anota a los demas jugadores en los lugares 31..28 con la posicion de su centity (0xf7eb80 +
 // e * 0x184: valido +0x140, lerpOrigin +0x148, yaw +0x158).
-constexpr uintptr_t CG_TIME = 0xf708dc, CG_ENTITIES = 0xf7eb80, COMPASS_FRIENDS = 0xf79a88;
-constexpr int CENT_SIZE = 0x184;
+// Un companero caido va con la posicion que manda el host y se dibuja como una cruz roja (Cod2_CompassIcon). La brujula
+// se esconde sola a los hud_fade_compass segundos (8) de la ultima vez que hizo falta: con un companero caido se la
+// vuelve a mostrar en cada frame (0x4a6130, cdecl parte del HUD: 2 = menu "Compass").
+constexpr uintptr_t CG_TIME = 0xf708dc, CG_ENTITIES = 0xf7eb80, COMPASS_FRIENDS = 0xf79a88, SHOW_HUD_PART = 0x4a6130;
+constexpr int CENT_SIZE = 0x184, FRIEND_SIZE = 0x18;
 void CompassFrame()
 {
     bool host = g_role == HOST && AnyRemote(), joiner = g_role == JOINER && g_joined;
@@ -3286,12 +3318,27 @@ void CompassFrame()
     int me = joiner ? g_slot : 0, now = *(int*)CG_TIME;
     for (int n = 0; n < MAX_CLIENTS; ++n) {
         const uint8_t* cent = (const uint8_t*)CG_ENTITIES + n * CENT_SIZE;
-        if (n == me || (host && !g_remote[n].active) || !cent[0x140]) continue;
-        uint8_t* slot = (uint8_t*)COMPASS_FRIENDS + (31 - n) * 0x18;
+        bool fallen = Fallen(n);
+        if (n == me || (host && !g_remote[n].active) || (!fallen && !cent[0x140])) continue;
+        uint8_t* slot = (uint8_t*)COMPASS_FRIENDS + (31 - n) * FRIEND_SIZE;
         *(int*)slot = now;
-        memcpy(slot + 4, cent + 0x148, 8);
+        if (fallen) ((void(__cdecl*)(int))SHOW_HUD_PART)(2);
+        memcpy(slot + 4, fallen ? (const uint8_t*)g_fallen.pos[n] : cent + 0x148, 8);
         *(float*)(slot + 0xc) = *(const float*)(cent + 0x158);
     }
+}
+
+// Por cada aliado de la brujula, antes de dibujar la flecha (llamadas a 0x4b0310 en 0x4c13d1 y 0x4c1449; r = x, y,
+// ancho, alto, angulo, color y material). Devuelve 1 si es un companero caido: va la cruz y no la flecha.
+extern "C" int __cdecl Cod2_CompassIcon(const uint8_t* slot, const float* r)
+{
+    int n = 31 - (int)(slot - (const uint8_t*)COMPASS_FRIENDS) / FRIEND_SIZE;
+    if (n < 0 || n >= MAX_CLIENTS || !Fallen(n)) return 0;
+    compass::DrawFallen(r, [](float x, float y, float w, float h, const float* color) {
+        ((void(__cdecl*)(float, float, float, float, float, const float*, void*))0x4b0310)(x, y, w, h, 0, color,
+                                                                                            *(void**)0xf5b494);  // "white"
+    });
+    return 1;
 }
 
 // Com_Frame (0x42ed20), en cada frame del juego: sin nivel corriendo (menu, carga) Cod2_Snapshot no se llama; el que
@@ -3571,6 +3618,18 @@ _Cod2_ActorFieldStub:
     call edx
 2:  push 0x4f9d9b
     ret
+.globl _Cod2_CompassIconStub
+_Cod2_CompassIconStub:
+    lea eax, [esp+4]
+    mov ecx, dword ptr [esp+0x54]
+    push eax
+    push ecx
+    call _Cod2_CompassIcon
+    add esp, 8
+    test eax, eax
+    jnz 1f
+    push 0x4b0310
+1:  ret
 .globl _Cod2_NoDObjBounds
 _Cod2_NoDObjBounds:
     xor eax, eax
@@ -3756,6 +3815,7 @@ extern "C" void Cod2_NoDObjBounds();
 extern "C" void Cod2_GetEntMatch();
 extern "C" void Cod2_ActorAllocStub();
 extern "C" void Cod2_ActorFieldStub();
+extern "C" void Cod2_CompassIconStub();
 
 // Antes de G_ShutdownGame (cambio de nivel, punto de control, error, salir): la memoria de los scripts sigue entre
 // niveles, asi que los arboles armados aca (cuerpos en el host, DObj copiados del host en el que se une) se sueltan
@@ -3919,6 +3979,8 @@ void Install()
     }
     if (Expect(0x4fc671, "\xe8\x5a\x02\x00\x00", 5) && Expect(0x4fc68c, "\xe8\x3f\x02\x00\x00", 5))  // ver Cod2_NoActorRoom
         CallTo(0x4fc671, (void*)Cod2_ActorAllocStub, 5), CallTo(0x4fc68c, (void*)Cod2_ActorAllocStub, 5);
+    if (Expect(0x4c13d1, "\xe8\x3a\xef\xfe\xff", 5) && Expect(0x4c1449, "\xe8\xc2\xee\xfe\xff", 5))  // ver Cod2_CompassIcon
+        CallTo(0x4c13d1, (void*)Cod2_CompassIconStub, 5), CallTo(0x4c1449, (void*)Cod2_CompassIconStub, 5);
     // Campo de soldado leido en algo que no es un soldado (0x4f9d1d): da "undefined". melee.gsc compara la postura del
     // enemigo (enemy.anim_pose, campo 0x26) salvo que sea level.player, y con un remoto de enemigo llenaba la pantalla
     // del host de errores de script (issue #34). Para un jugador se contesta su postura, como getstance (0x4ee37c).

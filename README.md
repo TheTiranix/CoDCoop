@@ -18,7 +18,7 @@ Play the **Call of Duty 1 (2003)** campaign, the **United Offensive** expansion 
 - **Steam or IP.** With Steam there are no ports to open: your friends see you in the menu and join with one click.
 - **Drop in, drop out.** If someone disconnects, or their game gets stuck on a menu or an error, the host keeps playing and frees their slot. They can join again from the Co-op menu.
 - **The pause menu doesn't stop the game** while teammates are connected.
-- **On screen.** Teammates show up on the compass (not yet in United Offensive), with messages when someone is down or being revived. Each teammate looks like a soldier of that campaign (American, British or Soviet).
+- **On screen.** Teammates show up on the compass (not yet in United Offensive), with messages when someone is down or being revived. A teammate who is down is a blinking red cross on the compass, in United Offensive too, so you know where to go. Each teammate looks like a soldier of that campaign (American, British or Soviet).
 - **United Offensive too.** The same install works for the expansion if it is in the same folder: start `CoDUOSP.exe` and use its Co-op menu.
 - **Call of Duty 2 too.** Same idea for the Call of Duty 2 campaign: see [Call of Duty 2](#call-of-duty-2) below.
 - **Same difficulty as the game.** Friendly fire is off by default and can be turned on in the Co-op menu.
@@ -87,7 +87,7 @@ The Call of Duty 2 campaign works the same way: the host runs the mission and up
 
 - **Steam:** same as in Call of Duty 1 (no ports to open; everyone starts the game from Steam, or everyone outside Steam). Friends can also join from the Steam friends list (right-click the host → **Join Game**).
 - **By IP:** connections use **UDP port 28962** (the host opens it on their router when playing over the internet, or uses a virtual network such as Radmin VPN or ZeroTier).
-- Teammates see each other (standing, crouching, prone, with the weapon in hand), shoot, ride the host's vehicles, show up on the compass and revive each other.
+- Teammates see each other (standing, crouching, prone, with the weapon in hand), shoot, ride the host's vehicles, show up on the compass (as a blinking red cross when they are down) and revive each other.
 - Teammates pick up weapons, grenades and ammo from the map. If the host doesn't have a weapon yet, the last one of that kind is left for them, in case the mission needs it.
 - When a level moves the host (a cutscene, a jump to another spot), teammates go with them. Restart Level and checkpoints reload everyone.
 - It works even if your game and the host's have different patches or mods that load the models in a different order.

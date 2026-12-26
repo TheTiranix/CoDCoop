@@ -16,6 +16,7 @@
 #include "hook.h"
 #include "steam.h"
 #include "lobby.h"
+#include "compass.h"
 
 static const CoreApi* g_api;
 
@@ -582,14 +583,71 @@ void CopyHostViewmodel(int n)
 // Brujula: el cgame dibuja a los aliados de la IA desde una tabla de 32 lugares (cgame+0x12601c, 16 bytes c/u: hora,
 // x, y, rumbo; se ve si la hora tiene menos de 800 ms) indexada por numero de actor. Los compañeros van en los
 // ultimos lugares (31 - jugador); solo chocarian con un aliado de la IA con indice de actor 28 o mas.
+// Un compañero caido se dibuja como una cruz roja (Coop_CompassIcon). UO: por ahora solo los caidos.
+const uint32_t COMPASS_FRIENDS_RVA = g::uo ? 0x2767b0 : 0x12601c, CG_TIME_RVA = g::uo ? 0x26d9d4 : 0x11e0a4;
+// CG_DrawRotatedPic (x, y, ancho, alto, angulo y el shader: CoD1 en EDX, UO sexto argumento) y su llamada por aliado
+const uint32_t ROTATED_PIC_RVA = g::uo ? 0x13c30 : 0x12260, FRIEND_PIC_CALL_RVA = g::uo ? 0xf2b0 : 0xd96c;
+const uint32_t CG_SYSCALL_RVA = g::uo ? 0x6e980 : 0x657e8, WHITE_SHADER_RVA = g::uo ? 0x24e4b0 : 0x1016d0;
+extern "C" uint8_t* g_rotatedPic;
+uint8_t* g_rotatedPic;
+
+// Por cada aliado de la brujula, antes de dibujar la flecha (slot = x de su lugar en la tabla; r = x, y, ancho, alto).
+// Devuelve 1 si es un compañero caido: va la cruz y no la flecha.
+extern "C" int __cdecl Coop_CompassIcon(const uint8_t* slot, const float* r)
+{
+    uint8_t* cg = g_rotatedPic - ROTATED_PIC_RVA;
+    int p = 31 - (int)(slot - (cg + COMPASS_FRIENDS_RVA)) / 16;
+    if (p < 0 || p >= g::MAX_CLIENTS || S->role == NONE || !S->downed[p]) return 0;
+    compass::DrawFallen(r, [cg](float x, float y, float w, float h, const float* color) {
+        int white = *(int*)(cg + WHITE_SHADER_RVA);
+        (*(int(__cdecl**)(int, ...))(cg + CG_SYSCALL_RVA))(0x4a, color);  // trap_R_SetColor
+        ((void(__attribute__((regparm(2)))*)(int, int, float, float, float, float, float, int))g_rotatedPic)(0, white, x, y, w, h,
+                                                                                                         0, white);
+    });
+    return 1;
+}
+asm(R"(
+.intel_syntax noprefix
+.globl _Coop_CompassIconStub
+_Coop_CompassIconStub:
+    push edx
+    lea eax, [esp+8]
+    push eax
+    push esi
+    call _Coop_CompassIcon
+    add esp, 8
+    pop edx
+    test eax, eax
+    jnz 1f
+    jmp dword ptr [_g_rotatedPic]
+1:  ret
+.att_syntax
+)");
+extern "C" void Coop_CompassIconStub();
+
+void HookCompass(bool on)
+{
+    uint8_t* cg = (uint8_t*)GetModuleHandleA(g::CgameDll());
+    if (!cg) return;
+    uint8_t *call = cg + FRIEND_PIC_CALL_RVA, *pic = cg + ROTATED_PIC_RVA;
+    uint8_t* to = call[0] == 0xE8 ? call + 5 + *(int32_t*)(call + 1) : nullptr;
+    if (on && to == pic) {
+        g_rotatedPic = pic;
+        hook::PatchRel32((uintptr_t)call, (void*)Coop_CompassIconStub);
+        Log("brujula: los caidos van con una cruz");
+    }
+    if (!on && to == (uint8_t*)Coop_CompassIconStub) hook::PatchRel32((uintptr_t)call, pic);
+}
+
 void DrawTeamOnCompass(uint8_t mask, const float (*pos)[3], int self)
 {
     uint8_t* cg = (uint8_t*)GetModuleHandleA(g::CgameDll());
-    if (!cg || g::uo) return;  // UO: tabla de la brujula sin verificar
-    int now = *(int*)(cg + 0x11e0a4);  // cg.time
+    if (!cg) return;
+    HookCompass(true);
+    int now = *(int*)(cg + CG_TIME_RVA);
     for (int p = 0; p < g::MAX_CLIENTS; ++p) {
-        if (p == self || !(mask >> p & 1)) continue;
-        int32_t* slot = (int32_t*)(cg + 0x12601c) + (31 - p) * 4;
+        if (p == self || !(mask >> p & 1) || (g::uo && !S->downed[p])) continue;
+        int32_t* slot = (int32_t*)(cg + COMPASS_FRIENDS_RVA) + (31 - p) * 4;
         slot[0] = now;
         memcpy(slot + 1, pos[p], 12);
     }
@@ -3946,6 +4004,7 @@ EXPORT void Coop_Shutdown()
     HookLoadGame(false);
     HookUsercmd(false);
     HookPlayerTrace(false);
+    HookCompass(false);
     SkipUiPauseCheck(false);
     steam::Stop();
     Log("nucleo descargado");
