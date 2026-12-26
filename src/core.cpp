@@ -1623,6 +1623,11 @@ void __cdecl Hook_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t* attacker, 
             snprintf(name, sizeof name, "%s", *tn ? tn : EntString(targ, 0x12e, 0x134));
             memcpy(o, targ + g::GE_ORIGIN, sizeof o);
         }
+        // bomber: _bf109_gmi.gsc suma el derribo (la medalla del HUD) solo si el avion lo mato level.player (issue #21).
+        // El dano de un companero a un Me-109 va a nombre del host. Modelo de la entidad: +0x131 (setmodel, RVA 0x35fc0).
+        if (g::uo && targ && attacker && attacker != g::Entity(0) && *(void**)(attacker + g::GE_CLIENT) && CoopActive() &&
+            S->role == HOST && !_stricmp(ModelName(targ[0x131]), "v_ge_air_me-109"))
+            attacker = g::Entity(0);
         g_origDamage(targ, inflictor, attacker, dir, point, damage, dflags, mod, hitLoc);
         if (ally && *(int*)(targ + g::GE_HEALTH) <= 0) {
             int a = attacker ? (int)(attacker - g::sv_gentities) / g::sv_gentitySize : -1;
@@ -1661,7 +1666,8 @@ void __cdecl Hook_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t* attacker, 
     }
 }
 
-// prueba: coopkill <n> <daño> -> G_Damage del mundo sobre el jugador n (con el modulo de juego como VM actual)
+// prueba: coopkill <n> <daño> [jugador] -> G_Damage del mundo (o de ese jugador) sobre el jugador n
+// (con el modulo de juego como VM actual)
 void Cmd_CoopKill()
 {
     int n = atoi(g::Argv(1)), damage = g::cmd_argc > 2 ? atoi(g::Argv(2)) : 100000;
@@ -1672,7 +1678,10 @@ void Cmd_CoopKill()
     *currentVM = g::gvm;
     g::inGameCall = 1;
     uint8_t* world = n < g::MAX_CLIENTS ? nullptr : g::Entity(g::MAX_GENTITIES - 2);  // entidad: el mundo la ataca
-    Hook_GDamage(g::Entity(n), world, world, nullptr, nullptr, damage, 0, 0, 0);
+    int mod = 0;
+    if (g::cmd_argc > 3 && PlayerInGame(atoi(g::Argv(3)))) world = g::Entity(atoi(g::Argv(3))), mod = 2;  // bala
+    if (mod) Log("coopkill %d: vida %d antes, recibe dano %d", n, *(int*)(g::Entity(n) + g::GE_HEALTH), g::Entity(n)[g::uo ? 0x12d : 0x129]);
+    Hook_GDamage(g::Entity(n), world, world, nullptr, nullptr, damage, 0, mod, 0);
     *currentVM = prevVM;
     g::inGameCall = prevIn;
     Log("coopkill %d %d -> vida %d", n, damage, *(int*)(g::Entity(n) + g::GE_HEALTH));

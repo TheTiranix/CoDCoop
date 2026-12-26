@@ -177,6 +177,7 @@ struct Remote {
 lobby::List g_lobby;  // host: los que esperan en el menu y los que ya entraron, con su nombre (src/lobby.h)
 bool g_lobbyDirty;    // host: mandar la lista ya (alguien entro o se fue)
 DWORD g_joinedAt[MAX_CLIENTS];  // host: cuando entro cada remoto
+int g_squadHandle;              // animscripts/squadmanager::addPlayerToSquad (ver HostSquads)
 int g_squadRuns[MAX_CLIENTS];   // host: 1 si ya se corrio addPlayerToSquad sobre el remoto (HostSquads)
 DWORD g_lastHeard[MAX_CLIENTS];  // host: ultimo paquete de cada remoto
 DWORD g_hostHeard;               // joiner: ultimo paquete del host
@@ -1464,9 +1465,19 @@ constexpr float LOW_HEALTH = 0.35f;
 int g_lastHealth[MAX_CLIENTS];
 DWORD g_hurtAt[MAX_CLIENTS], g_regenAt[MAX_CLIENTS];
 
+// La vida maxima del jugador esta dos veces: la del cliente (0x8624, la de la dificultad: 500, 275, 165 o 115) y la de la
+// entidad, que _load.gsc copia de la vida con la que empieza el nivel, y esa viene de la mision anterior. Si cambio la
+// dificultad quedan distintas: con 165 de 500 autoSaveHealthCheck (_autosave.gsc) ve menos de la mitad y no se graba
+// ningun punto de control en todo el nivel (duhoc_defend, issue #35), y los remotos entran con la otra. Vale la del cliente.
+constexpr int GC_MAXHEALTH = 0x8624;
 void HostRemoteHealth()
 {
     DWORD now = GetTickCount();
+    int hostMax = *(int*)(GClient(0) + GC_MAXHEALTH), *entMax = (int*)(Entity(0) + GE_MAXHEALTH);
+    if (hostMax > 0 && *entMax > 0 && *entMax != hostMax) {
+        Log("host: vida maxima %d, la de la dificultad es %d", *entMax, hostMax);
+        *entMax = hostMax;
+    }
     for (int n = 1; n < MAX_CLIENTS; ++n) {
         if (!PlayerIn(n) || g_downed[n]) {
             g_lastHealth[n] = 0;
@@ -1860,6 +1871,16 @@ constexpr char PATH_INIT_BYTES[] = "\xe8\x73\xdc\x02\x00";
 void RestorePathInit()
 {
     if (!memcmp((void*)PATH_INIT_CALL, "\x0F\x1F\x44\x00\x00", 5)) hook::Write(PATH_INIT_CALL, PATH_INIT_BYTES, 5);
+}
+
+// Aparicion de un soldado (0x4fc640): pide un lugar de soldado (0x4fc8d0, 32) y despues uno de objetivo de la IA (33).
+// Con los 32 ocupados, si es de los que tienen que aparecer (spawnflags 2) el juego saca al menos importante (0x4fcaf0)
+// y reintenta. Cada remoto usa un objetivo: con 31 soldados el primer pedido salia bien, el segundo no, y el soldado no
+// aparecia nunca (en duhoc_assault, el que vuela la puerta: no se podia seguir, issue #33). Sin objetivos libres se
+// contesta como con los 32 ocupados y el juego hace lugar igual que en el SP.
+extern "C" int __cdecl Cod2_NoActorRoom()
+{
+    return g_role == HOST && *(uint8_t**)LEVEL_SENTIENTS && !FreeSentients();
 }
 
 // el pedido de entrada que espera un lugar: se atiende apenas muere un soldado (ver HostWaitingJoin)
@@ -2319,9 +2340,11 @@ void HostMirrorSentients()
         uint8_t* s = g_remote[n].active && PlayerIn(n) ? *(uint8_t**)(Entity(n) + GE_SENTIENT) : nullptr;
         if (!s || s == host) continue;
         *(int*)(s + SENT_THREATBIAS) = *(const int*)(host + SENT_THREATBIAS);
-        s[SENT_IGNOREME] = host[SENT_IGNOREME];
-        if (lastIgnore[n] != host[SENT_IGNOREME])
-            lastIgnore[n] = host[SENT_IGNOREME], Log("jugador %d: la IA lo ignora %d, como al host", n + 1, lastIgnore[n]);
+        // recien entrado todavia no tiene .squad (HostSquads): con un soldado que lo eligiera de enemigo, battlechatter.gsc
+        // cortaba con "undefined is not a field object" (issue #34)
+        uint8_t ignore = host[SENT_IGNOREME] || (g_squadHandle && !g_squadRuns[n]);
+        s[SENT_IGNOREME] = ignore;
+        if (lastIgnore[n] != ignore) lastIgnore[n] = ignore, Log("jugador %d: la IA lo ignora %d", n + 1, ignore);
     }
 }
 
@@ -3045,9 +3068,9 @@ void Cmd_Where()
         if (*(int*)(GClient(n) + GC_CONNECTED) != 2) continue;
         const float* o = (const float*)(GClient(n) + PS_ORIGIN);
         uint8_t* l = LinkParent(n);
-        Log("coop2where %d: %.0f %.0f %.0f, piso %x, enganche %d, vida %d, arma %d, objetivos libres %d", n + 1, o[0], o[1],
+        Log("coop2where %d: %.0f %.0f %.0f, piso %x, enganche %d, vida %d de %d, arma %d, objetivos libres %d", n + 1, o[0], o[1],
             o[2], *(int*)(GClient(n) + 0x60), l ? (int)(l - (uint8_t*)G_ENTITIES) / GENTITY_SIZE : -1,
-            *(int*)(Entity(n) + GE_HEALTH), *(int*)(GClient(n) + 0xb0), free);
+            *(int*)(Entity(n) + GE_HEALTH), *(int*)(Entity(n) + GE_MAXHEALTH), *(int*)(GClient(n) + 0xb0), free);
     }
 }
 #ifdef COOP_PRUEBAS
@@ -3057,6 +3080,7 @@ void Cmd_Where()
 // coop2kill <jugador 1-4> -> ese jugador mata al soldado enemigo mas cercano (G_Damage con el de atacante)
 // coop2select <arma> -> al host se le elige esa arma como al levantarla (0x532060: ESI = cliente, EAX = arma)
 // coop2goto <targetname> -> lleva al host al medio de esa entidad (absmin/absmax en ent+0xc4/+0xd0)
+// coop2melee -> el jugador 2 cara a cara con el soldado enemigo mas cercano, los dos con vida de sobra
 // coop2fillsent <0|1> -> ocupa (o suelta) todos los objetivos libres de la IA, como con 32 soldados vivos
 int g_endMission;
 void RunEntThread(int ent, int handle);
@@ -3098,6 +3122,29 @@ void Cmd_Kill()
     Log("coop2kill %d: soldado %d a %.0f, vida %d", n + 1, best, sqrtf(bestD), *(int*)(a + GE_HEALTH));
     Cod2_GDamage(a, Entity(n), Entity(n), dir, point, 5000, 0, 2, 0);
     Log("coop2kill: queda con vida %d", *(int*)(a + GE_HEALTH));
+}
+void Cmd_Melee()
+{
+    if (!PlayerIn(1)) return;
+    float *o = (float*)(GClient(1) + PS_ORIGIN), bestD = 1e30f;
+    int best = -1;
+    for (int e = MAX_CLIENTS; e < MAX_ENTS; ++e) {
+        uint8_t* a = Entity(e);
+        uint8_t* s = a[0xa4] && a[0] == 9 ? *(uint8_t**)(a + 0x104) : nullptr;
+        if (!s || *(int*)(a + GE_HEALTH) <= 0 || *(int*)(s + 4) != 1) continue;
+        const float* q = (const float*)(a + 0xdc);
+        float d = (q[0] - o[0]) * (q[0] - o[0]) + (q[1] - o[1]) * (q[1] - o[1]) + (q[2] - o[2]) * (q[2] - o[2]);
+        if (d < bestD) bestD = d, best = e;
+    }
+    if (best < 0) { Log("coop2melee: no hay enemigos vivos"); return; }
+    if (bestD > 60 * 60) {
+        const float *q = (const float*)(Entity(best) + 0xdc), yaw = *(const float*)(Entity(best) + 0xec) * 0.0174533f;
+        float to[3] = {q[0] + 45 * cosf(yaw), q[1] + 45 * sinf(yaw), q[2] + 8};
+        memcpy(o, to, 12), memcpy(Entity(1) + 0xdc, to, 12), memcpy(Entity(1) + 0x20, to, 12);
+    }
+    SetHealth(1, 5000), g_downed[1] = false;
+    *(int*)(Entity(best) + GE_HEALTH) = 5000;
+    Log("coop2melee: el jugador 2 frente al soldado %d (estaba a %.0f)", best, sqrtf(bestD));
 }
 void Cmd_Select()
 {
@@ -3170,6 +3217,7 @@ void RegisterCommands()
     Cmd_AddCommand("coop2endmission", Cmd_EndMission);
     Cmd_AddCommand("coop2kill", Cmd_Kill);
     Cmd_AddCommand("coop2select", Cmd_Select);
+    Cmd_AddCommand("coop2melee", Cmd_Melee);
     Cmd_AddCommand("coop2fillsent", Cmd_FillSent);
     Cmd_AddCommand("coop2goto", Cmd_Goto);
 #endif
@@ -3361,7 +3409,6 @@ extern "C" void __cdecl Cod2_AfterSnapshot()
 // soldado tenia de enemigo a un remoto. Con los scripts del nivel todavia cargados (antes de Scr_EndLoadScripts,
 // llamada en 0x4eb551) se busca animscripts/squadmanager::addPlayerToSquad, y el host la corre una vez sobre cada
 // remoto (HostSquads).
-int g_squadHandle;
 // battlechatter_ai::removeFromSystem: deja battleChatter en false, como tiene el script a level.player. Sin ese campo,
 // al matar el remoto a un soldado, aiDeathEventThread cortaba la partida del host con "cannot cast undefined to bool"
 // (battlechatter_ai.gsc 692, attacker.battleChatter; el cartel decia squadmanager.gsc 389, issue #33).
@@ -3497,6 +3544,32 @@ _Cod2_GetEntMatch:
 5:  push 0x4fa0fd
     ret
 4:  push 0x4fa11b
+    ret
+.globl _Cod2_ActorAllocStub
+_Cod2_ActorAllocStub:
+    call _Cod2_NoActorRoom
+    test eax, eax
+    jnz 1f
+    push 0x4fc8d0
+    ret
+1:  xor eax, eax
+    ret
+.globl _Cod2_ActorFieldStub
+_Cod2_ActorFieldStub:
+    mov edx, ecx
+    mov ecx, dword ptr [ecx+0x100]
+    test ecx, ecx
+    jz 1f
+    push 0x4f9d27
+    ret
+1:  cmp ax, 0x8026
+    jne 2f
+    mov eax, dword ptr [edx+0xfc]
+    test eax, eax
+    jz 2f
+    mov edx, 0x4ee37c
+    call edx
+2:  push 0x4f9d9b
     ret
 .globl _Cod2_NoDObjBounds
 _Cod2_NoDObjBounds:
@@ -3681,6 +3754,8 @@ extern "C" void Cod2_ShotTraceStub();
 extern "C" void Cod2_EndLoadScriptsStub();
 extern "C" void Cod2_NoDObjBounds();
 extern "C" void Cod2_GetEntMatch();
+extern "C" void Cod2_ActorAllocStub();
+extern "C" void Cod2_ActorFieldStub();
 
 // Antes de G_ShutdownGame (cambio de nivel, punto de control, error, salir): la memoria de los scripts sigue entre
 // niveles, asi que los arboles armados aca (cuerpos en el host, DObj copiados del host en el que se une) se sueltan
@@ -3842,6 +3917,19 @@ void Install()
         *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_GetEntMatch - (0x4fa0f6 + 5));
         hook::Write(0x4fa0f6, jmp, 7);
     }
+    if (Expect(0x4fc671, "\xe8\x5a\x02\x00\x00", 5) && Expect(0x4fc68c, "\xe8\x3f\x02\x00\x00", 5))  // ver Cod2_NoActorRoom
+        CallTo(0x4fc671, (void*)Cod2_ActorAllocStub, 5), CallTo(0x4fc68c, (void*)Cod2_ActorAllocStub, 5);
+    // Campo de soldado leido en algo que no es un soldado (0x4f9d1d): da "undefined". melee.gsc compara la postura del
+    // enemigo (enemy.anim_pose, campo 0x26) salvo que sea level.player, y con un remoto de enemigo llenaba la pantalla
+    // del host de errores de script (issue #34). Para un jugador se contesta su postura, como getstance (0x4ee37c).
+    if (Expect(0x4f9d1d, "\x8b\x89\x00\x01\x00\x00\x85\xc9\x74\x74", 10)) {
+        uint8_t jmp[10] = {0xE9, 0, 0, 0, 0, 0x90, 0x90, 0x90, 0x90, 0x90};
+        *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_ActorFieldStub - (0x4f9d1d + 5));
+        hook::Write(0x4f9d1d, jmp, 10);
+    }
+    // clearTurretTarget cortaba el script con "Can't clear target on player's vehicle" si lo usa un jugador: el script
+    // del flak 88 (_vehicledrive.gsc) la llama cuando el que se sube no es level.player (issue #34). Ahi no hace nada.
+    if (Expect(0x514200, "\x68\xa0\xc5\x58\x00", 5)) hook::Write(0x514200, "\xeb\x53", 2);
     if (Expect(0x446f20, "\x6a\x01\xe8\xc9\x7c\xfc\xff", 7)) {  // fast_restart -> Cod2_FastRestart
         uint8_t jmp[5] = {0xE9, 0, 0, 0, 0};
         *(int32_t*)(jmp + 1) = (int32_t)((uintptr_t)Cod2_FastRestartStub - (0x446f20 + 5));
