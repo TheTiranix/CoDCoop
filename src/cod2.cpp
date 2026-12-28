@@ -2381,8 +2381,10 @@ void HostMirrorSentients()
     }
 }
 
+void HostOrphanGuns();
 void FreePlayerEntity(int n)
 {
+    HostOrphanGuns();  // antes de borrarlo: G_FreeEntity le saca el usuario al arma fija pero la deja marcada en uso
     ((void(__cdecl*)(uint8_t*))G_FREE_ENTITY)(Entity(n));
     *(int*)(GClient(n) + GC_CONNECTED) = 0;
     *(uint8_t**)(Client(n) + CL_GENTITY) = nullptr;
