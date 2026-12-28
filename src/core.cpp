@@ -1516,6 +1516,15 @@ uint8_t* g_damageHooked;  // base de gamex86 enganchada
 // ps: +0xe4 health, +0xec maxhealth.
 constexpr int FL_NOTARGET = 0x2;
 
+// El remoto va en un tanque que maneja el host (tankdrivecountry, tankdrivetown, kursk): al host lo cubre el tanque y el
+// remoto, enganchado afuera, caia en segundos. No recibe dano y la IA no lo ve, como en el blindado de CoD2 (issue #36).
+// Al manejar, el juego pone el numero del vehiculo en viewlocked_entNum del jugador (de pasajero no).
+extern uint8_t* g_riding[g::MAX_CLIENTS];
+bool HostDrives(int n)
+{
+    return n && g_riding[n] && *(int*)(g::PlayerState(0) + g::A(0x360, 0x5a4)) == *(uint16_t*)(g_riding[n] + 6);
+}
+
 bool CoopActive()
 {
     if (S->role != HOST) return false;
@@ -1696,6 +1705,7 @@ void __cdecl Hook_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t* attacker, 
         return;
     }
     if (S->downed[n] || InReviveGrace(n) || InJoinGrace()) return;  // caido, recien levantado o alguien recien entro
+    if (HostDrives(n)) return;
     // El daño final depende de la zona del golpe (G_Damage lo escala): se aplica con la vida inflada para que
     // no muera adentro, se mide cuanto bajo y recien ahi se decide entre herido, caido o muerto.
     constexpr int BOOST = 100000;
@@ -2133,6 +2143,19 @@ void HostVehicles()
     }
     *currentVM = prevVM;
     g::inGameCall = prevIn;
+}
+
+void HostHideRiders()  // la IA no ve al que va en el tanque del host
+{
+    static bool was[g::MAX_CLIENTS];
+    for (int n = 1; n < g::MAX_CLIENTS; ++n) {
+        bool now = S->remote[n].active && PlayerInGame(n) && HostDrives(n);
+        int& flags = *(int*)(g::Entity(n) + g::GE_FLAGS);
+        if (now) flags |= FL_NOTARGET;
+        else if (was[n] && !S->downed[n] && !InReviveGrace(n)) flags &= ~FL_NOTARGET;
+        if (now != was[n]) Log("jugador %d: %s", n, now ? "en el tanque del host, sin dano y la IA no lo ve" : "ya no va en el tanque del host");
+        was[n] = now;
+    }
 }
 
 // ver UseGive: al final del frame el resultado del script pasa al remoto y el host recupera su equipo; un arma que el
@@ -4122,6 +4145,7 @@ EXPORT void __cdecl Coop_HostFrame()
     if (dt > 0) HostAnimateBodies(dt);
     HostDownedFrame(dt);
     HostVehicles();
+    HostHideRiders();
     HostTurretUsers();
     HostUseGive();
     if (CoopActive()) HostCatchUp(dt);

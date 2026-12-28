@@ -1344,6 +1344,10 @@ void SetDowned(int n, bool down)
 
 extern bool g_testHurt;
 extern uint8_t* g_rideParent[MAX_CLIENTS];
+extern DWORD g_rideOff[MAX_CLIENTS];
+constexpr int MOD_CRUSH = 9;  // lo aplasta un vehiculo
+// el remoto va en un vehiculo que maneja el host (+0xf4 = quien lo usa): blindado de toujane_ride, tanques de libya y 88ridge
+bool HostDrives(int n) { return n && g_rideParent[n] && *(int*)(g_rideParent[n] + 0xf4) == 0; }
 
 // Dano entre jugadores: opcion del host (dvar coop2_friendlyfire, boton del menu Co-op). Lo crea "seta" como
 // texto: el valor en +8 es el string.
@@ -1367,7 +1371,10 @@ extern "C" void __cdecl Cod2_GDamage(uint8_t* targ, uint8_t* inflictor, uint8_t*
     if (g_downed[n]) return;       // caido: ya no recibe dano
     // En el vehiculo que maneja el host (el blindado de toujane_ride) el juego no le saca vida al que maneja; el remoto va
     // enganchado al mismo vehiculo y lo volteaban en unos segundos.
-    if (n && g_rideParent[n] && *(int*)(g_rideParent[n] + 0xf4) == 0) return;
+    if (HostDrives(n)) return;
+    // Recien bajado de un vehiculo que sigue andando: queda suelto adentro hasta ir al lado del host (HostRides), y al que
+    // el vehiculo no puede correr el juego lo aplasta (0x50fe40, 999999 de dano). Camion de beltot, issue #37.
+    if (mod == MOD_CRUSH && GetTickCount() - g_rideOff[n] < 4000) return;
     // El dano final depende de la parte del cuerpo y la dificultad (G_Damage lo escala): se aplica con la vida
     // inflada para que no muera adentro, se mide cuanto bajo y recien ahi se decide entre herido, caido o muerto.
     constexpr int BOOST = 100000;
@@ -2169,6 +2176,7 @@ uint8_t* HostCarrier(bool* follow)
     return parent;
 }
 
+DWORD g_rideOff[MAX_CLIENTS];    // cuando se lo solto del vehiculo
 DWORD g_rideDrop[MAX_CLIENTS];   // el host se bajo: el remoto baja a su lado cuando el host pisa
 bool g_rideFollow[MAX_CLIENTS];  // va en el lugar exacto del host (ver HostCarrier)
 bool g_hostCarried;              // algo lleva al host en este frame
@@ -2221,7 +2229,7 @@ void HostRides()
             if (mine == g_rideParent[n]) Unlink(n);
             g_rideParent[n] = nullptr;
             g_rideFollow[n] = false;
-            g_rideDrop[n] = GetTickCount();
+            g_rideOff[n] = g_rideDrop[n] = GetTickCount();
             Log("jugador %d: se suelta del vehiculo", n + 1);
         }
         // va donde quedo el host en cuanto este pisa (los jugadores no chocan entre ellos), o a los 1,5 s
@@ -2366,7 +2374,8 @@ void HostMirrorSentients()
         *(int*)(s + SENT_THREATBIAS) = *(const int*)(host + SENT_THREATBIAS);
         // recien entrado todavia no tiene .squad (HostSquads): con un soldado que lo eligiera de enemigo, battlechatter.gsc
         // cortaba con "undefined is not a field object" (issue #34)
-        uint8_t ignore = host[SENT_IGNOREME] || (g_squadHandle && !g_squadRuns[n]);
+        // en un vehiculo que maneja el host tampoco: el blanco es el que maneja, como en el SP (issue #36)
+        uint8_t ignore = host[SENT_IGNOREME] || (g_squadHandle && !g_squadRuns[n]) || HostDrives(n);
         s[SENT_IGNOREME] = ignore;
         if (lastIgnore[n] != ignore) lastIgnore[n] = ignore, Log("jugador %d: la IA lo ignora %d", n + 1, ignore);
     }
@@ -2443,6 +2452,49 @@ void ShowTurrets(uint8_t** hidden, int& count)
 {
     while (count > 0) *(uint32_t*)(hidden[--count] + ENT_EFLAGS) |= EF_TURRET_IN_USE;
 }
+// Arma fija que quedo a nombre de un remoto que ya no la usa: se grabo el punto de control con el remoto disparando y al
+// cargarlo entra de nuevo, desde cero; o se fue de la partida. A la torreta la atiende y la suelta el frame del jugador que
+// la usa (0x4e7f90): sin el quedaba ocupada y con el sonido de disparo para siempre (issue #37). Se suelta como 0x51b3d0
+// (torreta: datos en +0x10c, jugador con 0x300 en eFlags) y 0x511780 (vehiculo que se usa como arma, la flak 88: datos en
+// +0x108, 0x60000), sin mover al jugador.
+constexpr int GC_EFLAGS = 0x7c, GC_VIEWLOCKED = 0x564, GC_VIEWLOCKED_ENT = 0x568, GE_ACTIVE = 0x112, GE_LOOPSOUND = 6;
+void HostOrphanGuns()
+{
+    for (int e = MAX_CLIENTS, num = *(int*)LEVEL_NUM_ENTITIES; e < num; ++e) {
+        uint8_t* gun = Entity(e);
+        int n = *(int*)(gun + ENT_TURRET_USER);
+        if (!gun[GE_INUSE] || n < 1 || n >= MAX_CLIENTS) continue;
+        bool vehicle = !strcmp(ClassName(gun), "script_vehicle");
+        if (!vehicle && strcmp(ClassName(gun), "misc_turret") && strcmp(ClassName(gun), "misc_mg42"))
+            continue;  // en lo que tiran los jugadores +0xf4 es el dueno
+        uint8_t* info = *(uint8_t**)(gun + (vehicle ? 0x108 : 0x10c));
+        if (!info || (!vehicle && gun[GE_ACTIVE] != 1)) continue;
+        uint8_t* gc = GClient(n);
+        uint32_t mark = vehicle ? 0x60000 : 0x300;
+        bool his = *(int*)(gc + GC_VIEWLOCKED_ENT) == e;
+        if (PlayerIn(n) && his && (*(uint32_t*)(gc + GC_EFLAGS) & mark)) continue;
+        *(int*)(gun + ENT_TURRET_USER) = 0x7ff;
+        if (vehicle) {
+            *(uint32_t*)(gun + ENT_EFLAGS) &= ~EF_TURRET_IN_USE;
+            *(uint32_t*)(info + 0x174) &= ~1u;
+        } else {
+            gun[GE_ACTIVE] = 0;
+            *(uint16_t*)(gun + GE_LOOPSOUND) = 0;
+            *(int*)(info + 0x6c) = 0;
+            *(int*)(info + 0x68) = -1;
+            *(uint32_t*)(info + 8) &= ~0x800u;
+        }
+        if (his) {  // el lugar guardado sigue creyendo que la usa
+            *(uint32_t*)(gc + GC_EFLAGS) &= ~(vehicle ? 0xe0000u : 0x300u);
+            *(int*)(gc + GC_VIEWLOCKED) = 0;
+            *(int*)(gc + GC_VIEWLOCKED_ENT) = 0x7ff;
+            if (vehicle) *(int*)(Entity(n) + ENT_TURRET_USER) = 0x7ff;
+            else Entity(n)[GE_ACTIVE] = 0;
+        }
+        Log("host: el arma fija %d seguia a nombre del jugador %d, que no la usa: queda libre", e, n + 1);
+    }
+}
+
 uint8_t* g_hostHiddenTurrets[16];  // las del snapshot local del host (las vuelve Cod2_AfterSnapshot)
 int g_hostHiddenCount;
 
@@ -2450,6 +2502,7 @@ void HostSendSnapshots()
 {
     HostTimeouts();
     HostDropGhosts();
+    HostOrphanGuns();
     HostRides();
     HostCatchUp();
     HostArmRemotes();
@@ -3110,6 +3163,10 @@ void Cmd_Where()
 // coop2select <arma> -> al host se le elige esa arma como al levantarla (0x532060: ESI = cliente, EAX = arma)
 // coop2goto <targetname> -> lleva al host al medio de esa entidad (absmin/absmax en ent+0xc4/+0xd0)
 // coop2melee -> el jugador 2 cara a cara con el soldado enemigo mas cercano, los dos con vida de sobra
+// coop2guns -> armas fijas con usuario o cerca del jugador 2 (quien las usa, marcas y sonido en bucle)
+// coop2mount <jugador> -> sube a ese jugador a la MG42 mas cercana con la funcion del juego (0x51db50)
+// coop2crush <targetname> -> ese vehiculo, como si fuera andando, empuja al jugador 2 (0x50fe40)
+// coop2ride <targetname> <0|1> -> engancha al host a ese vehiculo, o lo suelta y lo deja al lado como los scripts
 // coop2fillsent <0|1> -> ocupa (o suelta) todos los objetivos libres de la IA, como con 32 soldados vivos
 int g_endMission;
 void RunEntThread(int ent, int handle);
@@ -3174,6 +3231,80 @@ void Cmd_Melee()
     SetHealth(1, 5000), g_downed[1] = false;
     *(int*)(Entity(best) + GE_HEALTH) = 5000;
     Log("coop2melee: el jugador 2 frente al soldado %d (estaba a %.0f)", best, sqrtf(bestD));
+}
+void Cmd_Guns()
+{
+    const float* o = (const float*)(GClient(1) + PS_ORIGIN);
+    for (int e = MAX_CLIENTS, num = *(int*)LEVEL_NUM_ENTITIES; e < num; ++e) {
+        uint8_t* g = Entity(e);
+        const char* c = ClassName(g);
+        if (!g[0xa4] || (strncmp(c, "misc_", 5) && strcmp(c, "script_vehicle"))) continue;
+        const float* q = (const float*)(g + 0xdc);
+        float d = sqrtf((q[0] - o[0]) * (q[0] - o[0]) + (q[1] - o[1]) * (q[1] - o[1]) + (q[2] - o[2]) * (q[2] - o[2]));
+        if (*(int*)(g + 0xf4) == 0x7ff && (d > 150 || c[0] == 's')) continue;
+        Log("coop2guns: %s %d a %.0f, usuario %d, activa %d, sonido %d, marcas %x, libre %s", c, e, d, *(int*)(g + 0xf4), g[0x112],
+            *(uint16_t*)(g + 6), *(uint32_t*)(g + 0x10), *(int*)(g + 0xf4) == 0x7ff ? "si" : "NO");
+    }
+    for (int n = 0; n < 2; ++n)
+        Log("coop2guns: jugador %d marcas %x, mira fija %d en %d", n + 1, *(uint32_t*)(GClient(n) + 0x7c), *(int*)(GClient(n) + 0x564),
+            *(int*)(GClient(n) + 0x568));
+}
+void Cmd_Mount()
+{
+    int n = *(int*)0x6c0280 > 1 ? atoi(((const char**)0x6bb680)[1]) - 1 : 1;
+    if (n < 0 || n >= MAX_CLIENTS || !PlayerIn(n)) return;
+    const float* o = (const float*)(GClient(n) + PS_ORIGIN);
+    uint8_t* best = nullptr;
+    float bd = 0;
+    for (int e = MAX_CLIENTS, num = *(int*)LEVEL_NUM_ENTITIES; e < num; ++e) {
+        uint8_t* g = Entity(e);
+        if (!g[0xa4] || strcmp(ClassName(g), "misc_turret") || *(int*)(g + 0xf4) != 0x7ff) continue;
+        const float* q = (const float*)(g + 0xdc);
+        float d = (q[0] - o[0]) * (q[0] - o[0]) + (q[1] - o[1]) * (q[1] - o[1]) + (q[2] - o[2]) * (q[2] - o[2]);
+        if (!best || d < bd) best = g, bd = d;
+    }
+    if (!best) { Log("coop2mount: no hay MG42 libre"); return; }
+    ((void(__cdecl*)(uint8_t*, uint8_t*))0x51db50)(best, Entity(n));
+    Log("coop2mount: jugador %d en la MG42 a %.0f", n + 1, sqrtf(bd));
+}
+void Cmd_Crush()
+{
+    for (int e = MAX_CLIENTS, num = *(int*)LEVEL_NUM_ENTITIES; e < num && *(int*)0x6c0280 > 1; ++e) {
+        uint8_t* v = Entity(e);
+        uint16_t t = *(uint16_t*)(v + 0x120);
+        if (!v[0xa4] || !t || strcmp((const char*)(*(uintptr_t*)SL_STRINGS + 4 + t * 8), ((const char**)0x6bb680)[1])) continue;
+        static float move[3] = {8, 0, 0}, turn[3];
+        uint8_t* ent = Entity(1);
+        float *m = move, *r = turn;
+        asm volatile("push %4\n\tcall *%5\n\tadd $4, %%esp" : "+S"(ent), "+D"(v), "+d"(m), "+c"(r)
+                     : "r"(move), "r"((uintptr_t)0x50fe40) : "eax", "memory", "cc");
+        Log("coop2crush: jugador 2 %s, enganche %d -> vida %d", *(uint32_t*)(GClient(1) + 0xc) & 1 ? "cuerpo a tierra" : "de pie",
+            *(void**)(Entity(1) + 0x1c8) ? 1 : 0, *(int*)(Entity(1) + GE_HEALTH));
+        return;
+    }
+}
+void Cmd_Ride()
+{
+    const char** argv = (const char**)0x6bb680;
+    if (*(int*)0x6c0280 < 3) return;
+    if (!atoi(argv[2])) {
+        Unlink(0);
+        float* o = (float*)(GClient(0) + PS_ORIGIN);
+        o[1] += 16, o[2] += 8;
+        memcpy(Entity(0) + 0xdc, o, 12), memcpy(Entity(0) + 0x20, o, 12);
+        Log("coop2ride: el host se suelta en %.0f %.0f %.0f", o[0], o[1], o[2]);
+        return;
+    }
+    for (int e = MAX_CLIENTS, num = *(int*)LEVEL_NUM_ENTITIES; e < num; ++e) {
+        uint16_t t = *(uint16_t*)(Entity(e) + 0x120);
+        if (!Entity(e)[0xa4] || !t || strcmp((const char*)(*(uintptr_t*)SL_STRINGS + 4 + t * 8), argv[1])) continue;
+        float* o = (float*)(GClient(0) + PS_ORIGIN);
+        memcpy(o, Entity(e) + 0xdc, 12), o[2] += 60;
+        memcpy(Entity(0) + 0xdc, o, 12);
+        Log("coop2ride: host a %s %d (%s): %d", argv[1], e, ClassName(Entity(e)), LinkTo(0, Entity(e)));
+        return;
+    }
+    Log("coop2ride: no hay '%s'", argv[1]);
 }
 void Cmd_Select()
 {
@@ -3247,6 +3378,10 @@ void RegisterCommands()
     Cmd_AddCommand("coop2kill", Cmd_Kill);
     Cmd_AddCommand("coop2select", Cmd_Select);
     Cmd_AddCommand("coop2melee", Cmd_Melee);
+    Cmd_AddCommand("coop2guns", Cmd_Guns);
+    Cmd_AddCommand("coop2ride", Cmd_Ride);
+    Cmd_AddCommand("coop2crush", Cmd_Crush);
+    Cmd_AddCommand("coop2mount", Cmd_Mount);
     Cmd_AddCommand("coop2fillsent", Cmd_FillSent);
     Cmd_AddCommand("coop2goto", Cmd_Goto);
 #endif

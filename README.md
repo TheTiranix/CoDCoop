@@ -11,7 +11,7 @@ Play the **Call of Duty 1 (2003)** campaign, the **United Offensive** expansion 
 - **Mission after mission.** When the host moves on to the next level, everyone else follows automatically.
 - **Saves and checkpoints.** When the host loads a game, goes back to a checkpoint or restarts the level, everyone reloads with them. Each teammate comes back where they were in that save, with their own health and weapons.
 - **The story follows the host.** The places that move the mission forward (where the squad waits for you, the area that starts the next attack) only count when the host walks into them, like in single player. If the squad stays put, the host has to go there.
-- **Vehicles.** Teammates ride along with the host and can shoot from the vehicle. On tanks they ride on top with an infantry weapon.
+- **Vehicles.** Teammates ride along with the host and can shoot from the vehicle. On tanks they ride on top with an infantry weapon, and enemies leave them alone while the host drives.
 - **Guns and turrets.** Teammates can use mounted machine guns, and a level that waits for "the player" on a turret accepts any of you. Anti-aircraft and anti-tank guns are for one player: when the host gets on one, the others stay free.
 - **Weapons and ammo.** Teammates pick up weapons, ammo, grenades and Panzerfausts from the map.
 - **Nobody gets left behind.** Anyone who stays too far from the host for a few seconds reappears right behind them. Joining a mission in progress puts you next to the host.
